@@ -65,7 +65,14 @@ export interface RunAssistantTurnResult {
 }
 
 const MAX_AGENTIC_TURNS = 3;
-const MAX_ORCHESTRATOR_BUDGET_MS = 45_000;
+const AI_TURN_TIMEOUT_MS = Math.max(
+  10_000,
+  Number(process.env.AI_TURN_TIMEOUT_MS ?? 50_000),
+);
+const MAX_ORCHESTRATOR_BUDGET_MS = Math.max(
+  AI_TURN_TIMEOUT_MS + 10_000,
+  Number(process.env.AI_ORCHESTRATOR_BUDGET_MS ?? 90_000),
+);
 const MAX_CONCURRENT_AI_TURNS = Math.max(
   1,
   Number(process.env.AI_MAX_CONCURRENCY ?? 6),
@@ -428,7 +435,7 @@ export async function runAssistantTurn(
           maxTokens,
           tools: toolsDisabledForRun || isFinalSynthesisTurn ? undefined : AI_TOOL_DEFINITIONS,
           toolChoice: toolsDisabledForRun || isFinalSynthesisTurn ? undefined : 'auto',
-          timeoutMs: Math.min(25_000, remainingMs),
+          timeoutMs: Math.min(AI_TURN_TIMEOUT_MS, remainingMs),
           traceId,
           signal: input.signal,
         });
@@ -450,7 +457,7 @@ export async function runAssistantTurn(
               messages,
               temperature,
               maxTokens,
-              timeoutMs: Math.min(25_000, retryMs),
+              timeoutMs: Math.min(AI_TURN_TIMEOUT_MS, retryMs),
               traceId,
               signal: input.signal,
             });
@@ -488,7 +495,7 @@ export async function runAssistantTurn(
               maxTokens,
               tools: toolsDisabledForRun || isFinalSynthesisTurn ? undefined : AI_TOOL_DEFINITIONS,
               toolChoice: toolsDisabledForRun || isFinalSynthesisTurn ? undefined : 'auto',
-              timeoutMs: Math.min(25_000, fallbackMs),
+              timeoutMs: Math.min(AI_TURN_TIMEOUT_MS, fallbackMs),
               traceId,
               signal: input.signal,
             });

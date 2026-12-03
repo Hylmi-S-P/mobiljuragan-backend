@@ -190,12 +190,15 @@ export async function handleCustomerAiChat(req: Request, res: Response): Promise
       if (!isPromptAlreadyLastMessage && !isTicketInitWrapper) {
         const senderId = req.user?.userId ?? tiket?.customerId;
         if (senderId) {
-          await ticketModel.createMessage({
-            ticket: { connect: { id: ticketId } },
-            sender: { connect: { id: senderId } },
-            body: prompt,
-            isCustomer: true,
-          });
+          await ticketModel.createMessage(
+            {
+              ticket: { connect: { id: ticketId } },
+              sender: { connect: { id: senderId } },
+              body: prompt,
+              isCustomer: true,
+            },
+            { dedupeWithinMs: 5_000 },
+          );
         }
 
         if (
@@ -219,11 +222,16 @@ export async function handleCustomerAiChat(req: Request, res: Response): Promise
       }
     }
 
-    const abortController = new AbortController();
+    // Pada chat tiket yang tersimpan di DB, jangan batalkan proses LLM hanya karena
+    // socket klien terputus di tengah jalan; biarkan balasan tetap disimpan ke tiket
+    // agar pelanggan tetap melihat jawabannya saat layar/SSE sinkron ulang.
+    const abortController = ticketId ? null : new AbortController();
     const putuskanAliran = () => {
-      if (!res.writableEnded) abortController.abort();
+      if (abortController && !res.writableEnded) abortController.abort();
     };
-    res.on('close', putuskanAliran);
+    if (abortController) {
+      res.on('close', putuskanAliran);
+    }
 
     try {
       const result = await runAssistantTurn({
@@ -233,28 +241,32 @@ export async function handleCustomerAiChat(req: Request, res: Response): Promise
         ticketId: ticketId ?? null,
         bookingId: tiket?.bookingId ?? null,
         isSandbox: false,
-        signal: abortController.signal,
+        signal: abortController?.signal,
       });
 
       if (ticketId) {
         await ticketModel.createAiMessage(ticketId, result.reply);
       }
 
-      res.status(200).json({
-        status: 'ok',
-        data: {
-          reply: result.reply,
-          latencyMs: result.latencyMs,
-          ticketId: ticketId ?? null,
-          fallback: result.fallbackUsed,
-          ragMode: result.rag.mode,
-          toolsUsed: result.toolsUsed.map((t) => t.name),
-          intentGuard: result.intentGuard,
-          ticketHandedOver: result.ticketHandedOver,
-        },
-      });
+      if (!res.writableEnded) {
+        res.status(200).json({
+          status: 'ok',
+          data: {
+            reply: result.reply,
+            latencyMs: result.latencyMs,
+            ticketId: ticketId ?? null,
+            fallback: result.fallbackUsed,
+            ragMode: result.rag.mode,
+            toolsUsed: result.toolsUsed.map((t) => t.name),
+            intentGuard: result.intentGuard,
+            ticketHandedOver: result.ticketHandedOver,
+          },
+        });
+      }
     } finally {
-      res.off('close', putuskanAliran);
+      if (abortController) {
+        res.off('close', putuskanAliran);
+      }
       if (shouldTrackInitialLock && ticketId) {
         inFlightInitialAiTickets.delete(ticketId);
       }
@@ -266,14 +278,16 @@ export async function handleCustomerAiChat(req: Request, res: Response): Promise
       `Untuk pengecekan armada maupun bantuan pesanan cepat, silakan hubungi customer service kami via WhatsApp resmi ${NOMOR_WHATSAPP_KANTOR}.`,
     ].join('\n\n');
 
-    res.status(200).json({
-      status: 'ok',
-      data: {
-        reply: balasanCadangan,
-        latencyMs: Date.now() - startTime,
-        ticketId: null,
-        fallback: true,
-      },
-    });
+    if (!res.writableEnded) {
+      res.status(200).json({
+        status: 'ok',
+        data: {
+          reply: balasanCadangan,
+          latencyMs: Date.now() - startTime,
+          ticketId: null,
+          fallback: true,
+        },
+      });
+    }
   }
 }
