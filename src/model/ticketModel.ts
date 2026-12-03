@@ -55,6 +55,45 @@ function extractTicketId(data: { ticket?: unknown }): string | undefined {
   return relasi?.connect?.id;
 }
 
+function extractSenderId(data: { sender?: unknown }): string | null {
+  const relasi = data.sender as { connect?: { id?: string } } | undefined;
+  return relasi?.connect?.id ?? null;
+}
+
+function isRetryableMessageTxError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as {
+    code?: string;
+    message?: string;
+    meta?: {
+      driverAdapterError?: {
+        cause?: {
+          code?: number | string;
+          originalCode?: number | string;
+          message?: string;
+          originalMessage?: string;
+        };
+      };
+    };
+  };
+
+  if (err.code === 'P2034' || err.code === 'P2002') return true;
+  const cause = err.meta?.driverAdapterError?.cause;
+  const driverCode = String(cause?.originalCode ?? cause?.code ?? '');
+  if (driverCode === '1020' || driverCode === '1213' || driverCode === '1205') {
+    return true;
+  }
+
+  const combinedMsg = [err.message, cause?.originalMessage, cause?.message]
+    .filter(Boolean)
+    .join(' ');
+  return (
+    combinedMsg.includes('Record has changed since last read') ||
+    combinedMsg.includes('Deadlock found') ||
+    combinedMsg.includes('Lock wait timeout')
+  );
+}
+
 /**
  * Lapisan model untuk tabel `support_tickets` dan `ticket_messages`.
  *
@@ -409,7 +448,10 @@ export const ticketModel = {
    * lalu bentrok pada indeks unik `[ticketId, sequence]`. Dengan menghitung di
    * dalam transaksi, pembacaan dan penulisan terjadi sebagai satu langkah.
    */
-  async createMessage(data: Omit<Prisma.TicketMessageCreateInput, 'sequence'>) {
+  async createMessage(
+    data: Omit<Prisma.TicketMessageCreateInput, 'sequence'>,
+    options?: { dedupeWithinMs?: number },
+  ) {
     const ticketId = extractTicketId(data);
     if (!ticketId) {
       // Tanpa id tiket, nomor urut tidak bisa dihitung. Biarkan Prisma yang
@@ -417,60 +459,108 @@ export const ticketModel = {
       return db.ticketMessage.create({ data: data as Prisma.TicketMessageCreateInput });
     }
 
-    return db.$transaction(async (tx) => {
-      /* Penjagaan status diletakkan di model, bukan hanya di controller.
-         Pesan bisa dibuat dari beberapa jalur (pelanggan, admin, asisten AI),
-         dan satu jalur yang lupa memeriksa akan menyisipkan pesan ke tiket yang
-         sudah tidak dipantau siapa pun: pelanggan mengira terkirim, admin tidak
-         pernah melihatnya. */
-      const tiket = await tx.supportTicket.findUnique({
-        where: { id: ticketId },
-        select: { status: true },
-      });
+    const MAX_ATTEMPTS = 3;
+    let lastError: unknown;
 
-      if (tiket && STATUS_FINAL.includes(tiket.status)) {
-        throw new AppError(
-          'TICKET_CLOSED',
-          'Tiket ini sudah selesai dan tidak menerima pesan baru. Buat tiket baru untuk melanjutkan.',
-          409,
-        );
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      try {
+        const hasil = await db.$transaction(async (tx) => {
+          /* Kunci baris tiket induk terlebih dahulu agar dua permintaan paralel pada
+             tiket yang sama mengantre secara berurutan, bukan saling membenturkan
+             pembacaan sequence / memicu galat lock MariaDB 1020 atau deadlock 1213. */
+          const lockedRows = await tx.$queryRaw<Array<{ status: TicketStatus }>>`
+            SELECT status FROM support_tickets WHERE id = ${ticketId} FOR UPDATE
+          `;
+          const tiket = lockedRows[0] ?? null;
+
+          /* Penjagaan status diletakkan di model, bukan hanya di controller.
+             Pesan bisa dibuat dari beberapa jalur (pelanggan, admin, asisten AI),
+             dan satu jalur yang lupa memeriksa akan menyisipkan pesan ke tiket yang
+             sudah tidak dipantau siapa pun: pelanggan mengira terkirim, admin tidak
+             pernah melihatnya. */
+          if (tiket && STATUS_FINAL.includes(tiket.status)) {
+            throw new AppError(
+              'TICKET_CLOSED',
+              'Tiket ini sudah selesai dan tidak menerima pesan baru. Buat tiket baru untuk melanjutkan.',
+              409,
+            );
+          }
+
+          const terakhir = await tx.ticketMessage.findFirst({
+            where: { ticketId },
+            orderBy: { sequence: 'desc' },
+            select: {
+              id: true,
+              ticketId: true,
+              senderId: true,
+              body: true,
+              isCustomer: true,
+              isAi: true,
+              sequence: true,
+              sentAt: true,
+            },
+          });
+
+          const dedupeMs = options?.dedupeWithinMs ?? 0;
+          if (dedupeMs > 0 && data.isCustomer === true && !data.isAi && terakhir) {
+            const incomingSenderId = extractSenderId(data);
+            const senderMatches =
+              incomingSenderId === null || terakhir.senderId === incomingSenderId;
+            if (
+              terakhir.isCustomer &&
+              !terakhir.isAi &&
+              terakhir.body.trim() === data.body.trim() &&
+              senderMatches &&
+              Date.now() - terakhir.sentAt.getTime() <= dedupeMs
+            ) {
+              return { pesan: terakhir, duplikat: true };
+            }
+          }
+
+          const pesan = await tx.ticketMessage.create({
+            data: { ...data, sequence: (terakhir?.sequence ?? 0) + 1 },
+          });
+
+          /* Setiap pesan baru menandai percakapan masih hidup.
+           *
+           * Tanpa ini, `lastActivityAt` hanya terisi saat tiket dibuat, sehingga tiket
+           * yang sedang aktif dibalas pun tetap terhitung diam dan akan ditutup
+           * otomatis pada siklus berikutnya. Diperbarui di dalam transaksi yang sama
+           * supaya pesan dan penandanya tidak pernah terpisah. */
+          await tx.supportTicket.update({
+            where: { id: ticketId },
+            data: { lastActivityAt: new Date() },
+          });
+
+          return { pesan, duplikat: false };
+        });
+
+        if (!hasil.duplikat) {
+          /* Disiarkan setelah transaksi selesai, bukan di dalamnya: penerima
+             peristiwa akan membaca ulang tiket, dan pesannya harus sudah terlihat
+             saat pembacaan itu terjadi. */
+          publishTicketEvent({
+            jenis: 'pesan',
+            ticketId,
+            sequence: hasil.pesan.sequence,
+            jumlahPesan: hasil.pesan.sequence,
+            versi: hasil.pesan.sentAt.toISOString(),
+          });
+        }
+
+        return hasil.pesan;
+      } catch (error) {
+        lastError = error;
+        if (attempt < MAX_ATTEMPTS && isRetryableMessageTxError(error)) {
+          const jitterMs = 40 * attempt + Math.floor(Math.random() * 40);
+          await new Promise((resolve) => setTimeout(resolve, jitterMs));
+          continue;
+        }
+        throw error;
       }
+    }
 
-      const terakhir = await tx.ticketMessage.findFirst({
-        where: { ticketId },
-        orderBy: { sequence: 'desc' },
-        select: { sequence: true },
-      });
-
-      const pesan = await tx.ticketMessage.create({
-        data: { ...data, sequence: (terakhir?.sequence ?? 0) + 1 },
-      });
-
-      /* Setiap pesan baru menandai percakapan masih hidup.
-       *
-       * Tanpa ini, `lastActivityAt` hanya terisi saat tiket dibuat, sehingga tiket
-       * yang sedang aktif dibalas pun tetap terhitung diam dan akan ditutup
-       * otomatis pada siklus berikutnya. Diperbarui di dalam transaksi yang sama
-       * supaya pesan dan penandanya tidak pernah terpisah. */
-      await tx.supportTicket.update({
-        where: { id: ticketId },
-        data: { lastActivityAt: new Date() },
-      });
-
-      return pesan;
-    }).then((pesan) => {
-      /* Disiarkan setelah transaksi selesai, bukan di dalamnya: penerima
-         peristiwa akan membaca ulang tiket, dan pesannya harus sudah terlihat
-         saat pembacaan itu terjadi. */
-      publishTicketEvent({
-        jenis: 'pesan',
-        ticketId,
-        sequence: pesan.sequence,
-        jumlahPesan: pesan.sequence,
-        versi: pesan.sentAt.toISOString(),
-      });
-      return pesan;
-    });
+    throw lastError;
   },
 
   /**

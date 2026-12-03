@@ -192,6 +192,11 @@ export function parseGatewayResponseBody(rawText: string, contentType: string): 
   };
 }
 
+const DEFAULT_GATEWAY_TIMEOUT_MS = Math.max(
+  10_000,
+  Number(process.env.AI_TURN_TIMEOUT_MS ?? 50_000),
+);
+
 /**
  * Mengirim satu putaran chat completion ke 9Router (OpenAI compatible).
  */
@@ -218,7 +223,10 @@ export async function callGatewayCompletion(input: {
       input.signal.addEventListener('abort', handleParentAbort, { once: true });
     }
   }
-  const timer = setTimeout(() => controller.abort(), input.timeoutMs ?? 25000);
+  const timer = setTimeout(
+    () => controller.abort(),
+    input.timeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS,
+  );
   const traceId = input.traceId ?? generateConversationTraceId();
 
   try {

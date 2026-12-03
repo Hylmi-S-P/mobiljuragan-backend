@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { AKAR_BACKEND, startHarness, stopServer } from './harness.js';
+import { AKAR_BACKEND, BASE_URL, startHarness, stopServer } from './harness.js';
 import {
   api,
   assignDriver,
@@ -37,6 +37,7 @@ interface MockGatewayState {
   failEmbeddings: boolean;
   rejectTools: boolean;
   forceOffline: boolean;
+  chatDelayMs: number;
   embeddingCalls: number;
   chatCalls: number;
   capturedChatRequests: MockChatRequestCapture[];
@@ -175,6 +176,7 @@ function createMock9RouterServer(): Promise<{
     failEmbeddings: false,
     rejectTools: false,
     forceOffline: false,
+    chatDelayMs: 0,
     embeddingCalls: 0,
     chatCalls: 0,
     capturedChatRequests: [],
@@ -231,151 +233,159 @@ function createMock9RouterServer(): Promise<{
           tools: parsed.tools,
         });
 
-        if (state.forceOffline) {
-          res.writeHead(503, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: 'Simulated gateway offline' } }));
-          return;
-        }
+        const respondChat = () => {
+          if (state.forceOffline) {
+            res.writeHead(503, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'Simulated gateway offline' } }));
+            return;
+          }
 
-        if (state.rejectTools && Array.isArray(parsed.tools) && parsed.tools.length > 0) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: 'Model does not support function tools' } }));
-          return;
-        }
+          if (state.rejectTools && Array.isArray(parsed.tools) && parsed.tools.length > 0) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'Model does not support function tools' } }));
+            return;
+          }
 
-        const msgs: Array<{ role: string; content: string | null }> = parsed.messages ?? [];
-        const sysPrompt = String(msgs.find((m) => m.role === 'system')?.content ?? '');
-        const lastMsg = msgs[msgs.length - 1];
+          const msgs: Array<{ role: string; content: string | null }> = parsed.messages ?? [];
+          const sysPrompt = String(msgs.find((m) => m.role === 'system')?.content ?? '');
+          const lastMsg = msgs[msgs.length - 1];
 
-        // Putaran lanjutan setelah backend menjalankan tool
-        if (lastMsg?.role === 'tool') {
-          let summaryText = 'Hasil pemeriksaan data operasional MobilJuragan: ';
-          try {
-            const toolPayload = JSON.parse(String(lastMsg.content ?? '{}'));
-            if (Array.isArray(toolPayload.units)) {
-              const unitSummary = toolPayload.units
-                .map(
-                  (u: any) =>
-                    `${u.name} (${u.availableForDates ? 'TERSEDIA' : 'TIDAK TERSEDIA'}) Rp ${u.pricePerDay}`,
-                )
-                .join('; ');
-              summaryText += `Ditemukan ${toolPayload.availableCount}/${toolPayload.totalMatching} armada tersedia. Rincian: ${unitSummary}`;
-            } else if (toolPayload.estimasiSubtotal !== undefined) {
-              summaryText += `Estimasi sewa ${toolPayload.vehicle?.name} selama ${toolPayload.hariSewa} hari (${toolPayload.rentalType}): total Rp ${toolPayload.estimasiSubtotal} (unit Rp ${toolPayload.hargaSewa} + supir Rp ${toolPayload.jasaSupir}).`;
-            } else if (Array.isArray(toolPayload.bookings)) {
-              if (toolPayload.bookings.length === 0) {
-                summaryText += toolPayload.message || 'Pesanan tidak ditemukan pada akun Anda.';
-              } else {
-                const b = toolPayload.bookings[0];
-                summaryText += `Pesanan ${b.bookingCode} berstatus ${b.status} (tahap ${b.subStage}), unit ${b.vehicle?.name}.`;
-                if (b.refund?.nomorRekeningMasked) {
-                  summaryText += ` Refund tujuan rekening ${b.refund.nomorRekeningMasked}.`;
+          // Putaran lanjutan setelah backend menjalankan tool
+          if (lastMsg?.role === 'tool') {
+            let summaryText = 'Hasil pemeriksaan data operasional MobilJuragan: ';
+            try {
+              const toolPayload = JSON.parse(String(lastMsg.content ?? '{}'));
+              if (Array.isArray(toolPayload.units)) {
+                const unitSummary = toolPayload.units
+                  .map(
+                    (u: any) =>
+                      `${u.name} (${u.availableForDates ? 'TERSEDIA' : 'TIDAK TERSEDIA'}) Rp ${u.pricePerDay}`,
+                  )
+                  .join('; ');
+                summaryText += `Ditemukan ${toolPayload.availableCount}/${toolPayload.totalMatching} armada tersedia. Rincian: ${unitSummary}`;
+              } else if (toolPayload.estimasiSubtotal !== undefined) {
+                summaryText += `Estimasi sewa ${toolPayload.vehicle?.name} selama ${toolPayload.hariSewa} hari (${toolPayload.rentalType}): total Rp ${toolPayload.estimasiSubtotal} (unit Rp ${toolPayload.hargaSewa} + supir Rp ${toolPayload.jasaSupir}).`;
+              } else if (Array.isArray(toolPayload.bookings)) {
+                if (toolPayload.bookings.length === 0) {
+                  summaryText += toolPayload.message || 'Pesanan tidak ditemukan pada akun Anda.';
+                } else {
+                  const b = toolPayload.bookings[0];
+                  summaryText += `Pesanan ${b.bookingCode} berstatus ${b.status} (tahap ${b.subStage}), unit ${b.vehicle?.name}.`;
+                  if (b.refund?.nomorRekeningMasked) {
+                    summaryText += ` Refund tujuan rekening ${b.refund.nomorRekeningMasked}.`;
+                  }
                 }
+              } else if (toolPayload.driverAssigned !== undefined) {
+                if (toolPayload.driverAssigned) {
+                  summaryText += `Supir bertugas: ${toolPayload.driver?.fullName}. Nomor HP: ${toolPayload.driver?.phoneNumber ?? 'belum dibuka (tunggu lunas)'}.`;
+                } else {
+                  summaryText += toolPayload.message || 'Belum ada supir yang ditugaskan.';
+                }
+              } else if (toolPayload.ticketNumber) {
+                summaryText += `Tiket bantuan ${toolPayload.ticketNumber} telah dibuat/dialihkan ke staf admin.`;
+              } else if (toolPayload.message) {
+                summaryText += toolPayload.message;
               }
-            } else if (toolPayload.driverAssigned !== undefined) {
-              if (toolPayload.driverAssigned) {
-                summaryText += `Supir bertugas: ${toolPayload.driver?.fullName}. Nomor HP: ${toolPayload.driver?.phoneNumber ?? 'belum dibuka (tunggu lunas)'}.`;
-              } else {
-                summaryText += toolPayload.message || 'Belum ada supir yang ditugaskan.';
-              }
-            } else if (toolPayload.ticketNumber) {
-              summaryText += `Tiket bantuan ${toolPayload.ticketNumber} telah dibuat/dialihkan ke staf admin.`;
-            } else if (toolPayload.message) {
-              summaryText += toolPayload.message;
+            } catch {
+              summaryText += String(lastMsg.content ?? '');
             }
-          } catch {
-            summaryText += String(lastMsg.content ?? '');
+
+            const mid = Math.ceil(summaryText.length / 2);
+            sendSseFrames(res, [
+              { choices: [{ index: 0, delta: { role: 'assistant', content: summaryText.slice(0, mid) }, finish_reason: null }] },
+              { choices: [{ index: 0, delta: { content: summaryText.slice(mid) }, finish_reason: 'stop' }], usage: { total_tokens: 75 } },
+            ]);
+            return;
           }
 
-          const mid = Math.ceil(summaryText.length / 2);
+          // Putaran pertama: deteksi niat tool call bila `tools` dikirim
+          const userText = String(lastMsg?.content ?? '');
+          const hasTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
+
+          if (hasTools) {
+            if (/cek ketersediaan/i.test(userText)) {
+              const dates = userText.match(/\d{4}-\d{2}-\d{2}/g) ?? ['2027-01-10', '2027-01-12'];
+              sendSseFrames(
+                res,
+                buildSseToolCallFrames('call_avail_1', 'checkVehicleAvailability', {
+                  startDate: dates[0],
+                  endDate: dates[1] ?? dates[0],
+                }),
+              );
+              return;
+            }
+
+            if (/estimasi harga/i.test(userText)) {
+              const dates = userText.match(/\d{4}-\d{2}-\d{2}/g) ?? ['2027-02-01', '2027-02-04'];
+              const rentalType = /lepas kunci/i.test(userText) ? 'WITHOUT_DRIVER' : 'WITH_DRIVER';
+              const vehicleMatch = userText.match(/unit\s+([A-Za-z0-9]+)/i);
+              sendSseFrames(
+                res,
+                buildSseToolCallFrames('call_price_1', 'estimateRentalPrice', {
+                  vehicleQuery: vehicleMatch?.[1] ?? 'Avanza',
+                  startDate: dates[0],
+                  endDate: dates[1] ?? '2027-02-04',
+                  rentalType,
+                }),
+              );
+              return;
+            }
+
+            if (/status pesanan/i.test(userText)) {
+              const codeMatch = userText.match(/\b(MJ-[A-Z0-9-]+)\b/i);
+              sendSseFrames(
+                res,
+                buildSseToolCallFrames(
+                  'call_booking_1',
+                  'getMyBookingStatus',
+                  codeMatch ? { bookingCode: codeMatch[1] } : {},
+                ),
+              );
+              return;
+            }
+
+            if (/siapa supir|nomor supir/i.test(userText)) {
+              const codeMatch = userText.match(/\b(MJ-[A-Z0-9-]+)\b/i);
+              sendSseFrames(
+                res,
+                buildSseToolCallFrames(
+                  'call_driver_1',
+                  'getDriverAssignment',
+                  codeMatch ? { bookingCode: codeMatch[1] } : {},
+                ),
+              );
+              return;
+            }
+
+            if (/sambungkan ke cs|buat tiket bantuan/i.test(userText)) {
+              sendSseFrames(
+                res,
+                buildSseToolCallFrames('call_ticket_1', 'createSupportTicket', {
+                  category: 'COMPLAINT',
+                  title: 'Butuh Bantuan Staf Admin',
+                  description: 'Pelanggan meminta pengalihan ke customer service manusia via chat.',
+                }),
+              );
+              return;
+            }
+          }
+
+          // Jawaban RAG berbasis konteks yang disuntikkan ke system prompt
+          const ctxMarker = '[KONTEKS PENGETAHUAN MOBILJURAGAN MERAUKE]';
+          const idx = sysPrompt.indexOf(ctxMarker);
+          const ragSlice = idx >= 0 ? sysPrompt.slice(idx + ctxMarker.length).trim() : '';
+          const answer = `Informasi resmi MobilJuragan: ${ragSlice.slice(0, 420) || 'Silakan hubungi CS.'}`;
+
           sendSseFrames(res, [
-            { choices: [{ index: 0, delta: { role: 'assistant', content: summaryText.slice(0, mid) }, finish_reason: null }] },
-            { choices: [{ index: 0, delta: { content: summaryText.slice(mid) }, finish_reason: 'stop' }], usage: { total_tokens: 75 } },
+            { choices: [{ index: 0, delta: { role: 'assistant', content: answer }, finish_reason: 'stop' }], usage: { total_tokens: 64 } },
           ]);
-          return;
+        };
+
+        if (state.chatDelayMs > 0) {
+          setTimeout(respondChat, state.chatDelayMs);
+        } else {
+          respondChat();
         }
-
-        // Putaran pertama: deteksi niat tool call bila `tools` dikirim
-        const userText = String(lastMsg?.content ?? '');
-        const hasTools = Array.isArray(parsed.tools) && parsed.tools.length > 0;
-
-        if (hasTools) {
-          if (/cek ketersediaan/i.test(userText)) {
-            const dates = userText.match(/\d{4}-\d{2}-\d{2}/g) ?? ['2027-01-10', '2027-01-12'];
-            sendSseFrames(
-              res,
-              buildSseToolCallFrames('call_avail_1', 'checkVehicleAvailability', {
-                startDate: dates[0],
-                endDate: dates[1] ?? dates[0],
-              }),
-            );
-            return;
-          }
-
-          if (/estimasi harga/i.test(userText)) {
-            const dates = userText.match(/\d{4}-\d{2}-\d{2}/g) ?? ['2027-02-01', '2027-02-04'];
-            const rentalType = /lepas kunci/i.test(userText) ? 'WITHOUT_DRIVER' : 'WITH_DRIVER';
-            const vehicleMatch = userText.match(/unit\s+([A-Za-z0-9]+)/i);
-            sendSseFrames(
-              res,
-              buildSseToolCallFrames('call_price_1', 'estimateRentalPrice', {
-                vehicleQuery: vehicleMatch?.[1] ?? 'Avanza',
-                startDate: dates[0],
-                endDate: dates[1] ?? '2027-02-04',
-                rentalType,
-              }),
-            );
-            return;
-          }
-
-          if (/status pesanan/i.test(userText)) {
-            const codeMatch = userText.match(/\b(MJ-[A-Z0-9-]+)\b/i);
-            sendSseFrames(
-              res,
-              buildSseToolCallFrames(
-                'call_booking_1',
-                'getMyBookingStatus',
-                codeMatch ? { bookingCode: codeMatch[1] } : {},
-              ),
-            );
-            return;
-          }
-
-          if (/siapa supir|nomor supir/i.test(userText)) {
-            const codeMatch = userText.match(/\b(MJ-[A-Z0-9-]+)\b/i);
-            sendSseFrames(
-              res,
-              buildSseToolCallFrames(
-                'call_driver_1',
-                'getDriverAssignment',
-                codeMatch ? { bookingCode: codeMatch[1] } : {},
-              ),
-            );
-            return;
-          }
-
-          if (/sambungkan ke cs|buat tiket bantuan/i.test(userText)) {
-            sendSseFrames(
-              res,
-              buildSseToolCallFrames('call_ticket_1', 'createSupportTicket', {
-                category: 'COMPLAINT',
-                title: 'Butuh Bantuan Staf Admin',
-                description: 'Pelanggan meminta pengalihan ke customer service manusia via chat.',
-              }),
-            );
-            return;
-          }
-        }
-
-        // Jawaban RAG berbasis konteks yang disuntikkan ke system prompt
-        const ctxMarker = '[KONTEKS PENGETAHUAN MOBILJURAGAN MERAUKE]';
-        const idx = sysPrompt.indexOf(ctxMarker);
-        const ragSlice = idx >= 0 ? sysPrompt.slice(idx + ctxMarker.length).trim() : '';
-        const answer = `Informasi resmi MobilJuragan: ${ragSlice.slice(0, 420) || 'Silakan hubungi CS.'}`;
-
-        sendSseFrames(res, [
-          { choices: [{ index: 0, delta: { role: 'assistant', content: answer }, finish_reason: 'stop' }], usage: { total_tokens: 64 } },
-        ]);
         return;
       }
 
@@ -400,6 +410,7 @@ function createMock9RouterServer(): Promise<{
           state.failEmbeddings = false;
           state.rejectTools = false;
           state.forceOffline = false;
+          state.chatDelayMs = 0;
           state.capturedChatRequests.length = 0;
         },
         close: () =>
@@ -1024,6 +1035,95 @@ const cases: E2eCase[] = [
       assert(
         !String(offlineRes.body.data.reply).includes('Hilux'),
         'Fallback offline tidak boleh mengarang unit Hilux yang tidak ada di armada',
+      );
+    },
+  },
+  {
+    id: 'AI-13',
+    nama: 'Chat tiket paralel bebas deadlock/duplikat dan tetap menyimpan balasan AI bila socket klien putus',
+    fn: async ({ mock }) => {
+      mock.reset();
+      const cust = await loginCustomer();
+
+      const sessionRes = await api('/tickets/ai-session', {
+        method: 'POST',
+        token: cust.token,
+        body: { title: 'Tiket Uji Konkurensi & Abort' },
+      });
+      harapan(sessionRes, [200, 201], 'buat tiket AI uji konkurensi');
+      const ticketId = sessionRes.body.data.id as string;
+
+      // Bagian A: kirim /tickets/:id/messages dan /ai/chat secara paralel dengan teks identik
+      const teksParalel = 'Bagaimana syarat lepas kunci koridor Unik99X?';
+      const [msgRes, aiRes] = await Promise.all([
+        api(`/tickets/${ticketId}/messages`, {
+          method: 'POST',
+          token: cust.token,
+          body: { body: teksParalel },
+        }),
+        api('/ai/chat', {
+          method: 'POST',
+          token: cust.token,
+          body: { ticketId, message: teksParalel },
+        }),
+      ]);
+
+      harapan(msgRes, 201, 'POST /tickets/:id/messages paralel');
+      harapan(aiRes, 200, 'POST /ai/chat paralel');
+      assert(aiRes.body.data.fallback === false, 'AI paralel tidak boleh jatuh ke fallback');
+
+      const detailA = await api(`/tickets/${ticketId}`, { token: cust.token });
+      harapan(detailA, 200, 'baca tiket setelah kirim paralel');
+      const msgsA = (detailA.body.data.messages ?? []) as Array<{
+        body: string;
+        isCustomer: boolean;
+        isAi: boolean;
+      }>;
+      const custCountA = msgsA.filter((m) => m.isCustomer && m.body === teksParalel).length;
+      const aiCountA = msgsA.filter((m) => m.isAi).length;
+      assert(
+        custCountA === 1,
+        `Pesan pelanggan paralel harus terdeduplikasi jadi 1, dapat ${custCountA}`,
+      );
+      assert(aiCountA === 1, `Harus ada tepat 1 balasan AI, dapat ${aiCountA}`);
+
+      // Bagian B: klien memutus koneksi lebih awal saat LLM sedang memproses
+      mock.state.chatDelayMs = 400;
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 80);
+
+      try {
+        await fetch(`${BASE_URL}/ai/chat`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cust.token}`,
+          },
+          body: JSON.stringify({
+            ticketId,
+            message: 'Mohon info rute koridor Unik99X Merauke2027 ya',
+          }),
+          signal: ac.signal,
+        });
+      } catch {
+        // AbortError memang diharapkan di sisi klien
+      }
+
+      // Tunggu pemrosesan server selesai menyimpan balasan AI ke database
+      await new Promise((resolve) => setTimeout(resolve, 650));
+
+      const detailB = await api(`/tickets/${ticketId}`, { token: cust.token });
+      harapan(detailB, 200, 'baca tiket setelah klien abort');
+      const msgsB = (detailB.body.data.messages ?? []) as Array<{
+        body: string;
+        isCustomer: boolean;
+        isAi: boolean;
+      }>;
+      const aiMsgsB = msgsB.filter((m) => m.isAi);
+      assert(aiMsgsB.length === 2, `Harus ada 2 balasan AI tersimpan, dapat ${aiMsgsB.length}`);
+      assert(
+        !aiMsgsB[1].body.includes('sedang sibuk sementara'),
+        `Balasan AI setelah klien abort tidak boleh menjadi fallback sibuk: ${aiMsgsB[1].body}`,
       );
     },
   },

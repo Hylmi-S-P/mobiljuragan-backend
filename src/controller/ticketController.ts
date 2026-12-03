@@ -798,12 +798,15 @@ export const ticketController = {
         await ticketModel.reopenClosedBySystem(id);
       }
 
-      const message = await ticketModel.createMessage({
-        ticket: { connect: { id } },
-        sender: { connect: { id: actor.userId } },
-        body,
-        isCustomer: true,
-      });
+      const message = await ticketModel.createMessage(
+        {
+          ticket: { connect: { id } },
+          sender: { connect: { id: actor.userId } },
+          body,
+          isCustomer: true,
+        },
+        existing.handledBy === TicketHandler.AI ? { dedupeWithinMs: 5_000 } : undefined,
+      );
 
       // Kembalikan tiket ke proses tim jika sebelumnya menunggu pelanggan.
       if (
