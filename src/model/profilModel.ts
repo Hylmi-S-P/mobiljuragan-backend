@@ -103,8 +103,8 @@ export const profilModel = {
   },
 
   ambilRingkasUntukLogin(phoneNumber: string) {
-    return db.user.findUnique({
-      where: { phoneNumber },
+    return db.user.findFirst({
+      where: { phoneNumber, role: UserRole.CUSTOMER },
       select: {
         id: true,
         fullName: true,

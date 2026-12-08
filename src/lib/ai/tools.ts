@@ -478,7 +478,7 @@ async function handleGetMyBookingStatus(
   const bookings = await db.booking.findMany({
     where: {
       customerId: ctx.user.userId,
-      ...(code ? { bookingCode: code } : ctx.bookingId && !code ? {} : {}),
+      ...(code ? { bookingCode: code } : ctx.bookingId ? { id: ctx.bookingId } : {}),
     },
     orderBy: { createdAt: 'desc' },
     take: 5,
@@ -607,7 +607,11 @@ async function handleGetDriverAssignment(
   const booking = await db.booking.findFirst({
     where: {
       customerId: ctx.user.userId,
-      ...(code ? { bookingCode: code } : { rentalType: RentalType.WITH_DRIVER }),
+      ...(code
+        ? { bookingCode: code }
+        : ctx.bookingId
+          ? { id: ctx.bookingId }
+          : { rentalType: RentalType.WITH_DRIVER }),
     },
     orderBy: { createdAt: 'desc' },
     include: {
@@ -725,6 +729,21 @@ async function handleCreateSupportTicket(
         whatsappKantor: NOMOR_WHATSAPP_KANTOR,
       };
     }
+  }
+
+  const openTicketCount = await db.supportTicket.count({
+    where: {
+      customerId: ctx.user.userId,
+      status: { in: [TicketStatus.OPEN, TicketStatus.IN_PROGRESS, TicketStatus.WAITING_CUSTOMER] },
+    },
+  });
+  if (openTicketCount >= 5) {
+    return {
+      ok: false,
+      error: 'TOO_MANY_OPEN_TICKETS',
+      message:
+        'Anda sudah memiliki 5 tiket bantuan aktif. Lanjutkan di tiket yang ada atau tutup tiket yang sudah selesai.',
+    };
   }
 
   let bookingIdToLink: string | null = null;

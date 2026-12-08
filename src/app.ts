@@ -106,9 +106,18 @@ app.use(
  * Tanpa pengaturan ini `req.ip` berisi alamat tunnel untuk semua orang, sehingga
  * pembatas laju menjadi satu kuota bersama dan kolom ip di audit log tidak berarti.
  */
-const trustProxy = process.env.TRUST_PROXY;
-if (trustProxy && trustProxy !== 'false') {
-  app.set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy);
+const trustProxyRaw = process.env.TRUST_PROXY?.trim();
+if (trustProxyRaw && trustProxyRaw !== 'false' && trustProxyRaw !== '0') {
+  if (trustProxyRaw === 'true') {
+    app.set('trust proxy', 1);
+  } else if (/^\d+$/.test(trustProxyRaw)) {
+    const hops = Number(trustProxyRaw);
+    if (hops >= 1 && hops <= 10) {
+      app.set('trust proxy', hops);
+    }
+  } else {
+    app.set('trust proxy', trustProxyRaw);
+  }
 }
 
 /* Batasi parser JSON standar ke 256 KB agar permintaan normal tidak mengalokasikan

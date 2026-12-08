@@ -4,6 +4,7 @@ import {
   recordGatewayLog,
   resolve9RouterConfig,
 } from '../ai/gatewayConfig.js';
+import { pastikanUrlGatewayAman } from '../ai/gatewayUrlValidator.js';
 
 export interface EmbeddingRequestOptions {
   gatewayUrl?: string;
@@ -95,7 +96,9 @@ export async function embedTexts(
         headers['Authorization'] = `Bearer ${target.apiKey}`;
       }
 
-      const res = await fetch(`${target.gatewayUrl}/embeddings`, {
+      const safeGatewayUrl = await pastikanUrlGatewayAman(target.gatewayUrl, 'gatewayUrl');
+
+      const res = await fetch(`${safeGatewayUrl}/embeddings`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -103,6 +106,7 @@ export async function embedTexts(
           input: batch.length === 1 ? batch[0] : batch,
         }),
         signal: controller.signal,
+        redirect: 'error',
       });
 
       const latencyMs = Date.now() - t0;

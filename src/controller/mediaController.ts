@@ -42,6 +42,18 @@ export const mediaController = {
         );
       }
 
+      const isStaff = user.role === UserRole.ADMIN || user.role === UserRole.SUPER_ADMIN;
+      if (
+        !isStaff &&
+        (kategoriMentah === 'FLEET_PHOTO' || kategoriMentah === 'DRIVER_LICENSE')
+      ) {
+        throw new AppError(
+          'FORBIDDEN',
+          'Kategori media ini hanya dapat diunggah oleh staf admin.',
+          403,
+        );
+      }
+
       const file = req.file;
       if (!file) {
         throw new AppError(

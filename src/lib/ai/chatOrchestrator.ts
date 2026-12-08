@@ -279,6 +279,23 @@ export async function runAssistantTurn(
   const guard = inspectPromptSafety(input.userMessage);
   const explicitHumanRequest = isExplicitHumanHandoverRequest(input.userMessage);
 
+  // Periksa pula riwayat percakapan dari klien terhadap pola prompt injection.
+  for (const item of input.historyMessages ?? []) {
+    const hGuard = inspectPromptSafety(item.content);
+    if (hGuard.status === 'PROMPT_INJECTION') {
+      return {
+        reply: hGuard.reply || '',
+        model: 'intent-guard',
+        latencyMs: Date.now() - t0,
+        rag: { mode: 'NONE', chunksUsed: [], latencyMs: 0 },
+        toolsUsed: [],
+        intentGuard: 'PROMPT_INJECTION',
+        fallbackUsed: false,
+        ticketHandedOver: false,
+      };
+    }
+  }
+
   // Fast-path keselamatan / keamanan sebelum memanggil RAG maupun LLM eksternal
   if (guard.blockedOrFastPath) {
     let ticketHandedOver = false;
@@ -363,8 +380,12 @@ export async function runAssistantTurn(
     activeModel: input.configOverride?.activeModel ?? dbSetting?.activeModel,
   });
 
-  const temperature = input.configOverride?.temperature ?? dbSetting?.temperature ?? 0.7;
-  const maxTokens = input.configOverride?.maxTokens ?? dbSetting?.maxTokens ?? 1200;
+  const rawTemp = input.configOverride?.temperature ?? dbSetting?.temperature ?? 0.7;
+  const temperature = Number.isFinite(rawTemp) ? Math.min(2, Math.max(0, rawTemp)) : 0.7;
+  const rawMaxTokens = input.configOverride?.maxTokens ?? dbSetting?.maxTokens ?? 1200;
+  const maxTokens = Number.isFinite(rawMaxTokens)
+    ? Math.min(8192, Math.max(64, Math.round(rawMaxTokens)))
+    : 1200;
   const customPrompt = input.configOverride?.systemPrompt ?? dbSetting?.systemPrompt;
   const enableRag = input.ragOverride ?? dbSetting?.enableRag ?? true;
 
@@ -473,7 +494,14 @@ export async function runAssistantTurn(
         ) {
           const altUrl = dbSetting.fallbackGatewayUrl?.trim() || activeGatewayUrl;
           const altModel = dbSetting.fallbackModel?.trim() || activeModel;
-          const altKey = dbSetting.fallbackApiKey?.trim() || activeApiKey;
+          let sameOrigin = false;
+          try {
+            sameOrigin = new URL(altUrl).origin === new URL(activeGatewayUrl).origin;
+          } catch {
+            sameOrigin = false;
+          }
+          const altKey =
+            dbSetting.fallbackApiKey?.trim() || (sameOrigin ? activeApiKey : '');
           const fallbackMs = deadlineMs - Date.now();
 
           if (
@@ -520,7 +548,7 @@ export async function runAssistantTurn(
           });
 
           for (const tc of completion.toolCalls) {
-            if (tc.function.name === 'createSupportTicket' && input.ticketId && !explicitHumanRequest) {
+            if (tc.function.name === 'createSupportTicket' && !explicitHumanRequest) {
               toolsUsed.push({
                 name: tc.function.name,
                 ok: false,

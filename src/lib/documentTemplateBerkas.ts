@@ -40,18 +40,32 @@ export function kenaliDokumen(isi: Buffer): JenisDokumenTerdeteksi {
     throw new AppError('DOCUMENT_EMPTY', 'Berkas dokumen kosong atau rusak.', 400);
   }
 
-  // PDF: "%PDF-" di awal berkas.
-  if (isi.toString('ascii', 0, 5) === '%PDF-') {
+  // PDF: diawali "%PDF-<versi>" dan diakhiri penanda "%%EOF".
+  if (/^%PDF-[12]\.\d/.test(isi.toString('ascii', 0, 8))) {
+    const ekor = isi.subarray(Math.max(0, isi.length - 2048));
+    if (!ekor.includes('%%EOF')) {
+      throw new AppError(
+        'DOCUMENT_TYPE_NOT_ALLOWED',
+        'Berkas PDF tidak valid atau rusak (penanda akhir berkas tidak ditemukan).',
+        400,
+      );
+    }
     return { jenis: 'pdf', ekstensi: 'pdf', mime: 'application/pdf' };
   }
 
   /*
-   * DOCX adalah arsip ZIP. Empat byte pertama "PK\x03\x04". Untuk memastikan
-   * ini benar-benar dokumen Word dan bukan ZIP sembarang, dicari penanda
-   * "word/" di dalam daftar isi arsip. Penanda itu selalu ada pada DOCX.
+   * DOCX adalah arsip ZIP. Empat byte pertama "PK\x03\x04". Wajib memiliki
+   * `[Content_Types].xml` dan `word/document.xml`, serta bebas macro VBA.
    */
   if (isi[0] === 0x50 && isi[1] === 0x4b && isi[2] === 0x03 && isi[3] === 0x04) {
-    if (isi.includes('word/')) {
+    if (isi.includes('word/vbaProject.bin')) {
+      throw new AppError(
+        'DOCUMENT_TYPE_NOT_ALLOWED',
+        'Dokumen Word yang mengandung macro tidak diizinkan.',
+        400,
+      );
+    }
+    if (isi.includes('[Content_Types].xml') && isi.includes('word/document.xml')) {
       return {
         jenis: 'docx',
         ekstensi: 'docx',
@@ -65,9 +79,13 @@ export function kenaliDokumen(isi: Buffer): JenisDokumenTerdeteksi {
     );
   }
 
-  // DOC lama: berkas OLE2, ditandai D0 CF 11 E0 A1 B1 1A E1.
+  // DOC lama: berkas OLE2, ditandai D0 CF 11 E0 A1 B1 1A E1 dan stream WordDocument.
   const tandaOle = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
-  if (tandaOle.every((b, i) => isi[i] === b)) {
+  if (
+    isi.length >= 512 &&
+    tandaOle.every((b, i) => isi[i] === b) &&
+    isi.includes(Buffer.from('WordDocument', 'utf16le'))
+  ) {
     return { jenis: 'doc', ekstensi: 'doc', mime: 'application/msword' };
   }
 

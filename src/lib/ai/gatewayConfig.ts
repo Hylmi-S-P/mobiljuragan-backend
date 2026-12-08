@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as crypto from 'node:crypto';
 import { db } from '../../db.js';
+import { isTrustedGatewayOrigin } from './gatewayUrlValidator.js';
 
 export type AiGatewayLogEvent =
   | 'CHAT_COMPLETION'
@@ -210,11 +211,13 @@ export function resolve9RouterConfig(
     dbConfig?.gatewayUrl?.trim() ||
     'http://localhost:20128/v1'
   ).replace(/\/+$/, '');
-  const apiKey =
-    process.env.NINEROUTER_API_KEY?.trim() ||
-    dbConfig?.apiKey?.trim() ||
-    readLocal9RouterApiKey() ||
-    '';
+  const trustedOrigin = isTrustedGatewayOrigin(gatewayUrl);
+  const apiKey = trustedOrigin
+    ? process.env.NINEROUTER_API_KEY?.trim() ||
+      dbConfig?.apiKey?.trim() ||
+      readLocal9RouterApiKey() ||
+      ''
+    : dbConfig?.apiKey?.trim() || '';
   const rawModel =
     process.env.NINEROUTER_MODEL?.trim() ||
     dbConfig?.activeModel?.trim() ||

@@ -39,3 +39,11 @@ adminAuthRouter.get(
   requireRole(UserRole.SUPER_ADMIN, UserRole.ADMIN),
   adminAuthController.me,
 );
+
+// Mencabut sesi admin saat keluar dari panel.
+adminAuthRouter.post(
+  '/logout',
+  requireAuth,
+  requireRole(UserRole.SUPER_ADMIN, UserRole.ADMIN),
+  adminAuthController.logout,
+);

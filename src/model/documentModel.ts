@@ -117,13 +117,14 @@ export const documentModel = {
    * menebak nama berkas bisa membaca KTP/SIM pelanggan lain.
    */
   async isFileOwnedByCustomer(key: string, customerId: string): Promise<boolean> {
+    const expectedUrl = `/api/v1/documents/file/${key}`;
     const found = await db.bookingDocument.findFirst({
       where: {
         booking: { customerId },
         OR: [
-          { statementLetterUrl: { contains: key } },
-          { ktpUrl: { contains: key } },
-          { simUrl: { contains: key } },
+          { statementLetterUrl: expectedUrl },
+          { ktpUrl: expectedUrl },
+          { simUrl: expectedUrl },
         ],
       },
       select: { id: true },

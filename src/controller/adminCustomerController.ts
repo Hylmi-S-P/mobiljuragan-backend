@@ -103,6 +103,9 @@ export const adminCustomerController = {
         namaBaru,
         namaLama: sebelum.user.fullName,
       });
+      if (!sesudah) {
+        throw new AppError('CUSTOMER_NOT_FOUND', 'Akun pelanggan tidak ditemukan.', 404);
+      }
 
       await catatIdentitas({
         userId: sebelum.user.id,
@@ -161,7 +164,7 @@ export const adminCustomerController = {
         userId: hasil.id,
         actorType: 'ADMIN',
         actorId: admin.id,
-        action: 'SESSIONS_REVOKED',
+        action: 'ACCOUNT_UNLOCKED',
         field: 'lockedUntil',
         before: 'terkunci',
         after: 'terbuka',
@@ -186,6 +189,9 @@ export const adminCustomerController = {
       const { reason } = req.body as { reason?: string };
 
       const hasil = await adminCustomerModel.cabutSesi(id);
+      if (!hasil) {
+        throw new AppError('CUSTOMER_NOT_FOUND', 'Akun pelanggan tidak ditemukan.', 404);
+      }
 
       await catatIdentitas({
         userId: hasil.id,
@@ -215,6 +221,9 @@ export const adminCustomerController = {
       const admin = aktor(req);
 
       const hasil = await adminCustomerModel.ubahStatusAktif(id, isActive);
+      if (!hasil) {
+        throw new AppError('CUSTOMER_NOT_FOUND', 'Akun pelanggan tidak ditemukan.', 404);
+      }
 
       await catatIdentitas({
         userId: hasil.id,
@@ -265,12 +274,15 @@ export const adminCustomerController = {
 
       if (hasil.mediaKeys.length > 0) {
         await Promise.all(
-          hasil.mediaKeys.map((key) =>
-            mediaStorage.hapus(key).catch((err) => {
-              logger.warn({ err, key, userId: id }, '[ADMIN] Gagal menghapus berkas media yatim.');
-              return false;
-            }),
-          ),
+          hasil.mediaKeys.map(async (key) => {
+            const sisa = await adminCustomerModel.countMediaReferences(key);
+            if (sisa === 0) {
+              await mediaStorage.hapus(key).catch((err) => {
+                logger.warn({ err, key, userId: id }, '[ADMIN] Gagal menghapus berkas media yatim.');
+                return false;
+              });
+            }
+          }),
         );
       }
 

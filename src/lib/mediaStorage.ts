@@ -27,8 +27,10 @@ const AKAR = resolve(process.env.MEDIA_DIR ?? join(process.cwd(), 'storage', 'me
 function pastikanJalurAmanDi(akar: string, objectKey: string): string {
   if (
     objectKey.length === 0 ||
+    objectKey.includes('\0') ||
     objectKey.startsWith('/') ||
     objectKey.startsWith('\\') ||
+    objectKey.includes('\\') ||
     /^[A-Za-z]:/.test(objectKey) ||
     objectKey.split(/[\\/]/).includes('..')
   ) {
@@ -52,6 +54,12 @@ function pastikanJalurAmanDi(akar: string, objectKey: string): string {
 
 function pastikanJalurAman(objectKey: string): string {
   return pastikanJalurAmanDi(AKAR, objectKey);
+}
+
+/** Memastikan objectKey aman untuk driver lokal maupun S3. */
+export function normalisasiKeyAman(objectKey: string): string {
+  pastikanJalurAman(objectKey);
+  return objectKey;
 }
 
 /**
@@ -142,26 +150,30 @@ export const mediaStorage = {
   akar: AKAR,
 
   async simpan(objectKey: string, isi: Buffer, contentType = 'image/webp'): Promise<BerkasTersimpan> {
-    if (PAKAI_S3) return simpanS3(objectKey, isi, contentType);
-    if (DRIVER === 'lokal') return simpanLokal(objectKey, isi);
+    const key = normalisasiKeyAman(objectKey);
+    if (PAKAI_S3) return simpanS3(key, isi, contentType);
+    if (DRIVER === 'lokal') return simpanLokal(key, isi);
     return belumDidukung();
   },
 
   async baca(objectKey: string): Promise<Buffer> {
-    if (PAKAI_S3) return bacaS3(objectKey);
-    if (DRIVER === 'lokal') return bacaLokal(objectKey);
+    const key = normalisasiKeyAman(objectKey);
+    if (PAKAI_S3) return bacaS3(key);
+    if (DRIVER === 'lokal') return bacaLokal(key);
     return belumDidukung();
   },
 
   async hapus(objectKey: string): Promise<boolean> {
-    if (PAKAI_S3) return hapusS3(objectKey);
-    if (DRIVER === 'lokal') return hapusLokal(objectKey);
+    const key = normalisasiKeyAman(objectKey);
+    if (PAKAI_S3) return hapusS3(key);
+    if (DRIVER === 'lokal') return hapusLokal(key);
     return belumDidukung();
   },
 
   async ada(objectKey: string): Promise<boolean> {
-    if (PAKAI_S3) return adaS3(objectKey);
-    if (DRIVER === 'lokal') return adaLokal(objectKey);
+    const key = normalisasiKeyAman(objectKey);
+    if (PAKAI_S3) return adaS3(key);
+    if (DRIVER === 'lokal') return adaLokal(key);
     return belumDidukung();
   },
 
@@ -172,8 +184,9 @@ export const mediaStorage = {
    * dijawab; driver lokal tetap langsung membuka berkas.
    */
   async aliran(objectKey: string): Promise<Readable> {
-    if (PAKAI_S3) return aliranS3(objectKey);
-    if (DRIVER === 'lokal') return createReadStream(pastikanJalurAman(objectKey));
+    const key = normalisasiKeyAman(objectKey);
+    if (PAKAI_S3) return aliranS3(key);
+    if (DRIVER === 'lokal') return createReadStream(pastikanJalurAman(key));
     return belumDidukung();
   },
 };

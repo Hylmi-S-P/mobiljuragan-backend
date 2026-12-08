@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { requireAuth } from '../../middleware/auth.js';
 import { validateBody } from '../../middleware/validate.js';
 import { profilController } from '../../controller/profilController.js';
+import { passwordChangeRateLimiter } from '../../middleware/rateLimiter.js';
 import { PANJANG_MINIMAL, BATAS_BYTE } from '../../lib/passwordPolicy.js';
 
 /**
@@ -48,6 +49,7 @@ meRouter.patch(
  */
 meRouter.patch(
   '/password',
+  passwordChangeRateLimiter,
   validateBody(
     z.object({
       currentPassword: z.string().min(1).optional(),

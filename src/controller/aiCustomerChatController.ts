@@ -40,18 +40,29 @@ export async function handleCustomerAiChat(req: Request, res: Response): Promise
     );
     const isTicketInitWrapper = Boolean(wrapperMatch);
     const prompt = wrapperMatch ? wrapperMatch[1].trim() : rawTrimmed;
+
+    if (!prompt) {
+      res.status(400).json({
+        status: 'error',
+        message: 'Pesan pertanyaan tidak boleh kosong.',
+      });
+      return;
+    }
+
+    if (rawTrimmed.length > (isTicketInitWrapper ? 1500 : 1000) || prompt.length > 1000) {
+      res.status(400).json({
+        status: 'error',
+        error: {
+          code: 'MESSAGE_TOO_LONG',
+          message: 'Pesan pertanyaan maksimal 1000 karakter.',
+        },
+      });
+      return;
+    }
+
     let tiket: Awaited<ReturnType<typeof ticketModel.findById>> = null;
 
     if (ticketId) {
-      tiket = await ticketModel.findById(ticketId);
-      if (!tiket) {
-        res.status(404).json({
-          status: 'error',
-          message: `Tiket dengan ID '${ticketId}' tidak ditemukan.`,
-        });
-        return;
-      }
-
       if (!req.user) {
         res.status(401).json({
           status: 'error',
@@ -64,7 +75,16 @@ export async function handleCustomerAiChat(req: Request, res: Response): Promise
         return;
       }
 
-      if (req.user.role === UserRole.CUSTOMER && tiket.customerId !== req.user.userId) {
+      tiket = await ticketModel.findById(ticketId);
+      if (!tiket) {
+        res.status(404).json({
+          status: 'error',
+          message: `Tiket dengan ID '${ticketId}' tidak ditemukan.`,
+        });
+        return;
+      }
+
+      if (req.user.role !== UserRole.CUSTOMER || tiket.customerId !== req.user.userId) {
         res.status(403).json({
           status: 'error',
           error: {
@@ -210,6 +230,14 @@ export async function handleCustomerAiChat(req: Request, res: Response): Promise
         }
       }
     } else if (Array.isArray(history)) {
+      if (history.length > 30) {
+        res.status(400).json({
+          status: 'error',
+          error: { code: 'HISTORY_TOO_LONG', message: 'Riwayat percakapan terlalu panjang.' },
+        });
+        return;
+      }
+      let totalChars = 0;
       for (const h of history.slice(-6)) {
         if (
           h &&
@@ -217,7 +245,19 @@ export async function handleCustomerAiChat(req: Request, res: Response): Promise
           typeof h.content === 'string' &&
           h.content.trim()
         ) {
-          historyMessages.push({ role: h.role, content: h.content.trim() });
+          const isi = h.content.trim();
+          if (isi.length > 1000 || totalChars + isi.length > 4000) {
+            res.status(400).json({
+              status: 'error',
+              error: {
+                code: 'HISTORY_TOO_LONG',
+                message: 'Panjang isi riwayat percakapan melebihi batas yang diizinkan.',
+              },
+            });
+            return;
+          }
+          totalChars += isi.length;
+          historyMessages.push({ role: h.role, content: isi });
         }
       }
     }

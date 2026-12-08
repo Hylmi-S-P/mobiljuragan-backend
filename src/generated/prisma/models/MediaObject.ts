@@ -311,10 +311,10 @@ export type MediaObjectOrderByWithRelationInput = {
 
 export type MediaObjectWhereUniqueInput = Prisma.AtLeast<{
   id?: string
-  sha256?: string
   AND?: Prisma.MediaObjectWhereInput | Prisma.MediaObjectWhereInput[]
   OR?: Prisma.MediaObjectWhereInput[]
   NOT?: Prisma.MediaObjectWhereInput | Prisma.MediaObjectWhereInput[]
+  sha256?: Prisma.StringFilter<"MediaObject"> | string
   objectKey?: Prisma.StringFilter<"MediaObject"> | string
   mimeType?: Prisma.StringFilter<"MediaObject"> | string
   byteSize?: Prisma.IntFilter<"MediaObject"> | number
@@ -326,7 +326,7 @@ export type MediaObjectWhereUniqueInput = Prisma.AtLeast<{
   ownerUserId?: Prisma.StringNullableFilter<"MediaObject"> | string | null
   createdAt?: Prisma.DateTimeFilter<"MediaObject"> | Date | string
   owner?: Prisma.XOR<Prisma.UserNullableScalarRelationFilter, Prisma.UserWhereInput> | null
-}, "id" | "sha256">
+}, "id">
 
 export type MediaObjectOrderByWithAggregationInput = {
   id?: Prisma.SortOrder
@@ -763,8 +763,8 @@ export type $MediaObjectPayload<ExtArgs extends runtime.Types.Extensions.Interna
   scalars: runtime.Types.Extensions.GetPayloadResult<{
     id: string
     /**
-     * SHA-256 isi berkas setelah normalisasi. Unik supaya unggahan berkas yang
-     * sama tidak menyimpan salinan kedua.
+     * SHA-256 isi berkas setelah normalisasi. Dipakai untuk deduplikasi blob fisik
+     * `objectKey`, sementara kepemilikan dan kategori tetap terpisah per baris unggahan.
      */
     sha256: string
     /**
