@@ -13,6 +13,7 @@ import {
   Prisma,
 } from '../generated/prisma/client.js';
 import { assertBookingTransition, BOOKING_BLOCKING_STATUSES, JAM_TENGGAT_KONFIRMASI_ADMIN } from '../lib/bookingStage.js';
+import { generateBookingCode } from '../lib/bookingCode.js';
 import { tenggatAwal } from '../lib/documentDeadline.js';
 import { AppError } from '../lib/response.js';
 import {
@@ -226,7 +227,177 @@ export const bookingModel = {
     });
   },
 
-  /** Armada dicari lewat uuid, externalId lengkap, atau awalan slug armada. */
+  /**
+   * Pembuatan pesanan atomik dengan row lock `users` dan `vehicles` agar tidak
+   * terjadi double-booking jadwal maupun bypass limit pesanan aktif per nomor.
+   */
+  async createAtomically(input: {
+    customerId: string;
+    vehicleIdentifier: string;
+    maxActiveBookings: number;
+    start: Date;
+    end: Date;
+    rentalType: RentalType;
+    pickupLocation: string | null;
+    customerRequest: string | null;
+    numberGuests: number | null;
+  }) {
+    for (let percobaan = 0; percobaan < 5; percobaan += 1) {
+      const bookingCode = generateBookingCode();
+      try {
+        return await db.$transaction(async (tx) => {
+          const lockedUsers = await tx.$queryRaw<
+            Array<{ id: string; phoneNumber: string | null }>
+          >`
+            SELECT id, phoneNumber FROM users WHERE id = ${input.customerId} FOR UPDATE
+          `;
+          if (lockedUsers.length === 0) {
+            throw new AppError('USER_NOT_FOUND', 'Akun pelanggan tidak ditemukan.', 404);
+          }
+
+          const phoneNumber = lockedUsers[0].phoneNumber;
+          if (phoneNumber) {
+            const pesananAktif = await tx.booking.count({
+              where: {
+                status: { in: BOOKING_BLOCKING_STATUSES },
+                customer: { phoneNumber },
+              },
+            });
+            if (pesananAktif >= input.maxActiveBookings) {
+              throw new AppError(
+                'BOOKING_ACTIVE_LIMIT_REACHED',
+                `Nomor ini sudah memegang ${pesananAktif} pesanan yang belum selesai. Selesaikan atau batalkan salah satunya dulu sebelum memesan lagi (maksimal ${input.maxActiveBookings} pesanan aktif).`,
+                409,
+              );
+            }
+          }
+
+          const vehicleRef = await tx.vehicle.findFirst({
+            where: {
+              OR: [
+                { id: input.vehicleIdentifier },
+                { externalId: input.vehicleIdentifier },
+                { externalId: { startsWith: `${input.vehicleIdentifier}-` } },
+              ],
+            },
+            select: { id: true },
+          });
+
+          if (!vehicleRef) {
+            throw new AppError(
+              'VEHICLE_NOT_FOUND',
+              `Armada dengan pengenal '${input.vehicleIdentifier}' tidak ditemukan.`,
+              404,
+            );
+          }
+
+          await tx.$queryRaw`
+            SELECT id FROM vehicles WHERE id = ${vehicleRef.id} FOR UPDATE
+          `;
+          const vehicle = await tx.vehicle.findUnique({
+            where: { id: vehicleRef.id },
+            select: {
+              id: true,
+              name: true,
+              operationalStatus: true,
+              serviceExpectedDoneAt: true,
+            },
+          });
+          if (!vehicle) {
+            throw new AppError(
+              'VEHICLE_NOT_FOUND',
+              `Armada dengan pengenal '${input.vehicleIdentifier}' tidak ditemukan.`,
+              404,
+            );
+          }
+
+          const blockedByStatus =
+            vehicle.operationalStatus === OperationalStatus.MAINTENANCE ||
+            vehicle.operationalStatus === OperationalStatus.UNAVAILABLE ||
+            (vehicle.operationalStatus === OperationalStatus.IN_SERVICE &&
+              (!vehicle.serviceExpectedDoneAt ||
+                vehicle.serviceExpectedDoneAt.getTime() > input.start.getTime()));
+
+          if (blockedByStatus) {
+            throw new AppError(
+              'BOOKING_VEHICLE_UNAVAILABLE',
+              `Armada '${vehicle.name}' sedang dalam status operasional ${vehicle.operationalStatus} dan belum tersedia untuk jadwal tersebut.`,
+              409,
+            );
+          }
+
+          const conflictingBooking = await tx.booking.findFirst({
+            where: {
+              vehicleId: vehicle.id,
+              status: { in: BOOKING_BLOCKING_STATUSES },
+              startDateTime: { lt: input.end },
+              endDateTime: { gt: input.start },
+            },
+            select: { id: true },
+          });
+
+          if (conflictingBooking) {
+            throw new AppError(
+              'BOOKING_VEHICLE_UNAVAILABLE',
+              `Armada '${vehicle.name}' sudah terpesan pada jadwal tersebut. Silakan pilih armada lain atau sesuaikan tanggal sewa.`,
+              409,
+            );
+          }
+
+          const sekarang = new Date();
+          const booking = await tx.booking.create({
+            data: {
+              bookingCode,
+              customerId: input.customerId,
+              vehicleId: vehicle.id,
+              startDateTime: input.start,
+              endDateTime: input.end,
+              rentalType: input.rentalType,
+              pickupLocation: normalizePickupLocation(input.pickupLocation),
+              customerRequest: input.customerRequest,
+              numberGuests: input.numberGuests,
+              tariffStatus: TariffStatus.PENDING_TEAM_CONFIRMATION,
+              quotedAmount: null,
+              status: BookingStatus.CREATED,
+              createdAt: sekarang,
+              documentDeadlineAt:
+                input.rentalType === RentalType.WITHOUT_DRIVER
+                  ? tenggatAwal(sekarang, input.start)
+                  : null,
+              documentDeadlineState:
+                input.rentalType === RentalType.WITHOUT_DRIVER
+                  ? DocumentDeadlineState.RUNNING
+                  : DocumentDeadlineState.NONE,
+            },
+            include: { vehicle: bookingVehicleSummary },
+          });
+
+          await tx.bookingStatusHistory.create({
+            data: {
+              bookingId: booking.id,
+              fromStatus: null,
+              toStatus: BookingStatus.CREATED,
+              actor: BookingStatusActor.CUSTOMER,
+              actorUserId: input.customerId,
+              note: 'Pemesanan sewa dibuat oleh pelanggan. Menunggu konfirmasi tarif dan armada oleh tim.',
+            },
+          });
+
+          return booking;
+        });
+      } catch (error) {
+        const prismaErr = error as { code?: string };
+        if (prismaErr?.code === 'P2002' && percobaan < 4) {
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    throw new AppError('BOOKING_CODE_CONFLICT', 'Gagal membuat kode pesanan unik. Silakan coba lagi.', 409);
+  },
+
+  /** Armada dicari lewat uuid, externalId lengkap, atau awalan kode unit. */
   findVehicleByIdOrExternalId(id: string) {
     return db.vehicle.findFirst({
       where: {
@@ -234,8 +405,6 @@ export const bookingModel = {
           { id },
           { externalId: id },
           { externalId: { startsWith: `${id}-` } },
-          { externalId: { startsWith: id } },
-          { externalId: { contains: id } },
         ],
       },
     });
@@ -312,6 +481,7 @@ export const bookingModel = {
         status: true,
         tariffStatus: true,
         quotedAmount: true,
+        finalAmount: true,
         startDateTime: true,
         endDateTime: true,
         createdAt: true,
@@ -415,6 +585,7 @@ export const bookingModel = {
   updateStatusWithHistoryAndAudit(input: {
     id: string;
     nextStatus: BookingStatus;
+    expectedCurrentStatus?: BookingStatus;
     note: string | null;
     /** Null untuk perubahan yang dipicu sistem, bukan orang. */
     actorUserId: string | null;
@@ -432,16 +603,75 @@ export const bookingModel = {
     };
   }) {
     return db.$transaction(async (tx) => {
-      const booking = await tx.booking.findFirst({
+      const bookingRef = await tx.booking.findFirst({
         where: { OR: [{ id: input.id }, { bookingCode: input.id }] },
-        include: { vehicle: true, customer: true, payment: true },
+        select: { id: true },
+      });
+      if (!bookingRef) return null;
+
+      await tx.$queryRaw`
+        SELECT id FROM bookings WHERE id = ${bookingRef.id} FOR UPDATE
+      `;
+
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingRef.id },
+        include: { vehicle: true, customer: true, payment: true, document: true },
       });
 
       if (!booking) return null;
 
+      if (
+        input.expectedCurrentStatus !== undefined &&
+        booking.status !== input.expectedCurrentStatus
+      ) {
+        return { kind: 'conflict' as const, booking };
+      }
+
       /* Urutan tahap dijaga di satu tempat (lib/bookingStage): pesanan tidak boleh
          meloncat dari permintaan masuk langsung ke pembayaran. */
       assertBookingTransition(booking.status, input.nextStatus);
+
+      // Kunci relasi terkait mengikuti urutan lock deterministik:
+      // bookings -> payments -> booking_documents -> vehicles -> drivers
+      if (booking.payment?.id) {
+        await tx.$queryRaw`
+          SELECT id FROM payments WHERE id = ${booking.payment.id} FOR UPDATE
+        `;
+      }
+      if (
+        booking.rentalType === RentalType.WITHOUT_DRIVER &&
+        (input.nextStatus === BookingStatus.PENDING_CONFIRMATION ||
+          input.nextStatus === BookingStatus.CONFIRMED ||
+          input.nextStatus === BookingStatus.IN_PROGRESS)
+      ) {
+        await tx.$queryRaw`
+          SELECT id FROM booking_documents WHERE bookingId = ${booking.id} FOR UPDATE
+        `;
+      }
+      if (
+        input.nextStatus === BookingStatus.CONFIRMED ||
+        input.nextStatus === BookingStatus.IN_PROGRESS ||
+        input.nextStatus === BookingStatus.COMPLETED ||
+        input.nextStatus === BookingStatus.CANCELLED ||
+        input.nextStatus === BookingStatus.REJECTED
+      ) {
+        await tx.$queryRaw`
+          SELECT id FROM vehicles WHERE id = ${booking.vehicleId} FOR UPDATE
+        `;
+      }
+      if (booking.driverId) {
+        await tx.$queryRaw`
+          SELECT id FROM drivers WHERE id = ${booking.driverId} FOR UPDATE
+        `;
+      }
+
+      const latestPayment = booking.payment?.id
+        ? await tx.payment.findUnique({ where: { id: booking.payment.id } })
+        : await tx.payment.findUnique({ where: { bookingId: booking.id } });
+      const latestDocument = booking.document?.id
+        ? await tx.bookingDocument.findUnique({ where: { id: booking.document.id } })
+        : await tx.bookingDocument.findUnique({ where: { bookingId: booking.id } });
+      const latestVehicle = await tx.vehicle.findUnique({ where: { id: booking.vehicleId } });
 
       /* Admin/staf tidak boleh membatalkan atau menolak pesanan ketika bukti
          pembayaran pelanggan sedang menunggu verifikasi (PENDING_VERIFICATION).
@@ -451,7 +681,7 @@ export const bookingModel = {
           input.nextStatus === BookingStatus.REJECTED) &&
         (input.actor === BookingStatusActor.SUPER_ADMIN ||
           input.actor === BookingStatusActor.ADMIN) &&
-        booking.payment?.status === PaymentStatus.PENDING_VERIFICATION
+        latestPayment?.status === PaymentStatus.PENDING_VERIFICATION
       ) {
         throw new AppError(
           'PAYMENT_VERIFICATION_REQUIRED',
@@ -468,23 +698,15 @@ export const bookingModel = {
 
       if (input.nextStatus === BookingStatus.CONFIRMED) {
         komponenTarif = hitungKomponenTarif({
-          pricePerDay: booking.vehicle.pricePerDay,
+          pricePerDay: (latestVehicle ?? booking.vehicle).pricePerDay,
           start: booking.startDateTime,
           end: booking.endDateTime,
           rentalType: booking.rentalType,
-          driverDailyRate: await getDriverDailyRate(),
+          driverDailyRate: await getDriverDailyRate(tx),
         });
 
         if (komponenTarif.subtotal <= 0) {
           return { kind: 'tariff_required' as const, booking };
-        }
-      }
-
-      /* Armada hanya boleh diserahkan setelah pembayaran diverifikasi staff. */
-      if (input.nextStatus === BookingStatus.IN_PROGRESS) {
-        const payment = await tx.payment.findUnique({ where: { bookingId: booking.id } });
-        if (payment?.status !== PaymentStatus.PAID) {
-          return { kind: 'payment_unverified' as const, booking };
         }
       }
 
@@ -506,71 +728,63 @@ export const bookingModel = {
         if (conflict) return { kind: 'conflict' as const, booking };
       }
 
-      /* Booking bersupir wajib punya supir terpilih sebelum dikonfirmasi.
-         Pesanan lepas kunci tidak terikat aturan ini. */
-      if (isConfirming && booking.rentalType === RentalType.WITH_DRIVER && !booking.driverId) {
-        return { kind: 'driver_required' as const, booking };
-      }
-
-      /* Booking lepas kunci wajib memiliki seluruh dokumen yang telah diverifikasi sebelum dikonfirmasi tarif. */
-      if (isConfirming && booking.rentalType === RentalType.WITHOUT_DRIVER) {
-        const doc = await tx.bookingDocument.findUnique({
-          where: { bookingId: booking.id },
+      /* Booking bersupir wajib punya supir aktif & siap sebelum dikonfirmasi. */
+      if (isConfirming && booking.rentalType === RentalType.WITH_DRIVER) {
+        if (!booking.driverId) {
+          return { kind: 'driver_required' as const, booking };
+        }
+        const assignedDriver = await tx.driver.findUnique({
+          where: { id: booking.driverId },
+          select: { fullName: true, isActive: true, readiness: true },
         });
-        const isVerified = doc?.status === DocumentStatus.VERIFIED;
-        if (!isVerified) {
-          return { kind: 'documents_unverified' as const, booking };
+        if (
+          !assignedDriver ||
+          !assignedDriver.isActive ||
+          assignedDriver.readiness === DriverReadiness.LIBUR
+        ) {
+          throw new AppError(
+            'DRIVER_NOT_AVAILABLE',
+            `Supir yang ditugaskan (${assignedDriver?.fullName ?? booking.driverId}) tidak aktif atau berstatus LIBUR. Pilih supir lain sebelum konfirmasi.`,
+            409,
+          );
         }
       }
 
-      /* Menerima permintaan berarti pesanan naik ke tahap penetapan tarif dan
-         otomatis menahan satu unit dari katalog selama 24 jam. Untuk sewa lepas
-         kunci, syaratnya dokumen sudah diperiksa lebih dulu: kalau tidak, admin
-         bisa menerima permintaan yang dokumennya masih ditolak, unitnya hilang
-         dari katalog, lalu pesanan batal sendiri karena tarif tak kunjung
-         ditetapkan sementara pelanggan belum memperbaiki berkasnya. */
+      /* Booking lepas kunci wajib memiliki seluruh dokumen yang telah diverifikasi. */
       if (
-        input.nextStatus === BookingStatus.PENDING_CONFIRMATION &&
-        booking.rentalType === RentalType.WITHOUT_DRIVER
+        booking.rentalType === RentalType.WITHOUT_DRIVER &&
+        (isConfirming ||
+          isStartingRental ||
+          input.nextStatus === BookingStatus.PENDING_CONFIRMATION)
       ) {
-        const doc = await tx.bookingDocument.findUnique({
-          where: { bookingId: booking.id },
-        });
-        if (doc?.status !== DocumentStatus.VERIFIED) {
+        if (latestDocument?.status !== DocumentStatus.VERIFIED) {
           return { kind: 'documents_unverified' as const, booking };
         }
       }
 
-      /* Armada tidak boleh diserahkan sebelum uangnya benar-benar masuk.
-         Sebelumnya tombol "Serahkan Armada" bisa ditekan pada pesanan yang
-         pembayarannya belum diverifikasi: status berubah menjadi IN_PROGRESS,
-         unit keluar dari kantor, dan tidak ada satu pun pemeriksaan yang menahan
-         langkah itu. Pemeriksaan ini sengaja hanya menjaga transisi MASUK ke
-         IN_PROGRESS, bukan seluruh status sesudahnya, supaya pesanan yang sudah
-         berjalan tetap bisa diselesaikan menjadi COMPLETED walaupun data
-         pembayarannya kemudian berubah. */
-      if (isStartingRental && booking.payment?.status !== PaymentStatus.PAID) {
+      /* Armada tidak boleh diserahkan sebelum uangnya benar-benar masuk. */
+      if (isStartingRental && latestPayment?.status !== PaymentStatus.PAID) {
         return { kind: 'payment_unverified' as const, booking };
       }
 
+      const operationalStatus =
+        latestVehicle?.operationalStatus ?? booking.vehicle.operationalStatus;
       if (
         isStartingRental &&
-        (booking.vehicle.operationalStatus === OperationalStatus.IN_SERVICE ||
-          booking.vehicle.operationalStatus === OperationalStatus.MAINTENANCE ||
-          booking.vehicle.operationalStatus === OperationalStatus.UNAVAILABLE)
+        (operationalStatus === OperationalStatus.IN_SERVICE ||
+          operationalStatus === OperationalStatus.MAINTENANCE ||
+          operationalStatus === OperationalStatus.UNAVAILABLE)
       ) {
         throw new AppError(
           'VEHICLE_NOT_READY',
-          `Armada '${booking.vehicle.name}' sedang berstatus ${booking.vehicle.operationalStatus} dan belum siap diserahkan. Selesaikan masa pemeriksaan atau servis terlebih dahulu.`,
+          `Armada '${booking.vehicle.name}' sedang berstatus ${operationalStatus} dan belum siap diserahkan. Selesaikan masa pemeriksaan atau servis terlebih dahulu.`,
           409,
         );
       }
 
-      const updateData: Prisma.BookingUpdateInput = { status: input.nextStatus };
+      const updateData: Prisma.BookingUpdateManyMutationInput = { status: input.nextStatus };
 
-      /* Tenggat admin hanya berlaku selama pesanan menunggu penetapan tarif.
-         Begitu keluar dari tahap itu, tenggatnya dikosongkan supaya penjadwal
-         tidak pernah membatalkan pesanan yang sudah diproses. */
+      /* Tenggat admin hanya berlaku selama pesanan menunggu penetapan tarif. */
       if (input.nextStatus === BookingStatus.PENDING_CONFIRMATION) {
         updateData.adminDeadlineAt = new Date(
           Date.now() + JAM_TENGGAT_KONFIRMASI_ADMIN * 60 * 60 * 1000,
@@ -580,6 +794,8 @@ export const bookingModel = {
       }
 
       if (
+        input.nextStatus === BookingStatus.IN_PROGRESS ||
+        input.nextStatus === BookingStatus.COMPLETED ||
         input.nextStatus === BookingStatus.CANCELLED ||
         input.nextStatus === BookingStatus.REJECTED
       ) {
@@ -589,16 +805,12 @@ export const bookingModel = {
 
       // Mengisi tarif sekaligus menandai tarif sudah dikonfirmasi tim.
       if (isConfirming && komponenTarif) {
-        /* Total final dikunci di sini, sekali. `quotedAmount` tetap subtotal
-           katalog (harga sewa + jasa supir) supaya rinciannya masih terbaca;
-           `finalAmount` adalah angka yang benar-benar ditagihkan. */
         const barisPenyesuaian = await tx.bookingLineItem.findMany({
           where: { bookingId: booking.id, dibatalkanPada: null },
           select: { nominal: true, arah: true, dibatalkanPada: true },
         });
 
-        updateData.quotedAmount = komponenTarif.subtotal;
-        updateData.finalAmount = hitungTotalFinal(
+        const totalFinal = hitungTotalFinal(
           komponenTarif.subtotal,
           barisPenyesuaian.map((item) => ({
             nominal: Number(item.nominal),
@@ -606,54 +818,47 @@ export const bookingModel = {
             dibatalkanPada: item.dibatalkanPada,
           })),
         );
+
+        if (totalFinal <= 0) {
+          throw new AppError(
+            'INVALID_FINAL_AMOUNT',
+            'Total akhir tagihan tidak boleh nol atau negatif. Periksa penyesuaian biaya sebelum mengonfirmasi tarif.',
+            409,
+          );
+        }
+
+        updateData.quotedAmount = komponenTarif.subtotal;
+        updateData.finalAmount = totalFinal;
         updateData.tariffStatus = TariffStatus.CONFIRMED;
       }
 
-      /* Mencatat kapan unit benar-benar diserahkan. Jadwal yang diisi pelanggan
-         hanya rencana; waktu serah terima adalah kejadian yang perlu dibuktikan
-         bila penyewa mengembalikan unit di luar jadwal. */
       if (isStartingRental) {
         updateData.handedOverAt = new Date();
       }
 
-      /* Pesanan yang dibatalkan atau ditolak SETELAH dibayar menimbulkan kewajiban
-         mengembalikan uang. Catatan ini dulu tidak pernah dibuat: nominal refund
-         hanya dihitung di aplikasi mobile lalu disimpan di cache perangkat, jadi
-         kantor tidak punya daftar siapa yang harus ditransfer balik.
+      const jenis =
+        latestPayment && statusMembukaRefund(input.nextStatus)
+          ? jenisRefund(latestPayment.status)
+          : null;
 
-         Pesanan juga bisa ditutup saat bukti transfer masih menunggu pemeriksaan.
-         Dulu kasus itu tidak menghasilkan catatan apa pun: pembayarannya
-         menggantung selamanya di PENDING_VERIFICATION dan uang pelanggan hilang
-         dari pandangan kantor. Sekarang catatannya tetap dibuat, hanya ditandai
-         `danaTerverifikasi: false` supaya nominalnya dicocokkan dengan mutasi bank
-         lebih dulu.
-
-         Dicatat sebelum pembacaan akhir di bawah supaya respons status langsung
-         membawa angka pengembaliannya, bukan menunggu satu permintaan lagi. */
-      const jenis = booking.payment && statusMembukaRefund(input.nextStatus)
-        ? jenisRefund(booking.payment.status)
-        : null;
-
-      if (jenis && booking.payment) {
+      if (jenis && latestPayment) {
         const dibatalkanOleh = pembatalDari(input.actor);
-        const totalDibayar = Number(booking.payment.totalAmount);
+        const totalDibayar = Number(latestPayment.totalAmount);
         const terverifikasi = jenis === 'TERVERIFIKASI';
 
-        /* Potongan pembatalan hanya berlaku untuk uang yang benar-benar sudah
-           masuk. Kalau bukti transfernya belum diperiksa, nominal penuh dicatat
-           dulu dan kantor yang memutuskan setelah melihat mutasi. */
         const hitungan = terverifikasi
           ? hitungNominalRefund(totalDibayar, dibatalkanOleh)
           : { totalDibayar, potongan: 0, nominal: totalDibayar };
 
         const alasan = terverifikasi
           ? input.note
-          : [input.note, 'Bukti transfer belum diverifikasi; cocokkan mutasi bank sebelum mentransfer balik.']
+          : [
+              input.note,
+              'Bukti transfer belum diverifikasi; cocokkan mutasi bank sebelum mentransfer balik.',
+            ]
               .filter(Boolean)
               .join(' ');
 
-        /* Rekening yang diisi pelanggan saat membatalkan ikut disimpan supaya
-           kantor tidak perlu menelepon untuk menanyakan tujuan transfer. */
         const rekening = input.refundAccount
           ? {
               namaBank: input.refundAccount.bankName,
@@ -662,13 +867,11 @@ export const bookingModel = {
             }
           : {};
 
-        /* Pembatalan oleh admin/sistem tidak memotong apa pun, tetapi admin tetap
-           boleh menimpa nominalnya saat memproses pengembalian. */
         await tx.bookingRefund.upsert({
           where: { bookingId: booking.id },
           create: {
             bookingId: booking.id,
-            paymentId: booking.payment.id,
+            paymentId: latestPayment.id,
             totalDibayar: new Prisma.Decimal(hitungan.totalDibayar),
             potongan: new Prisma.Decimal(hitungan.potongan),
             nominal: new Prisma.Decimal(hitungan.nominal),
@@ -691,25 +894,35 @@ export const bookingModel = {
         });
 
         await tx.payment.update({
-          where: { id: booking.payment.id },
+          where: { id: latestPayment.id },
           data: {
             status: terverifikasi ? PaymentStatus.REFUNDED : PaymentStatus.FAILED,
             notes: terverifikasi
-              ? booking.payment.notes
+              ? latestPayment.notes
               : 'Pesanan dibatalkan sebelum bukti transfer diverifikasi.',
           },
         });
       }
 
-      const updatedBooking = await tx.booking.update({
-        where: { id: booking.id },
+      const conditionalUpdate = await tx.booking.updateMany({
+        where: { id: booking.id, status: booking.status },
         data: updateData,
+      });
+
+      if (conditionalUpdate.count !== 1) {
+        throw new AppError(
+          'BOOKING_STATUS_CONFLICT',
+          'Status pesanan berubah secara bersamaan. Muat ulang halaman lalu coba lagi.',
+          409,
+        );
+      }
+
+      const updatedBooking = await tx.booking.findUniqueOrThrow({
+        where: { id: booking.id },
         include: {
           vehicle: true,
           customer: true,
           driver: bookingDriverSummary,
-          /* Pengembalian dana ikut dikirim supaya aplikasi langsung tahu nominal
-             yang harus ditransfer balik, tanpa menebak dari status pembayaran. */
           refund: true,
         },
       });
@@ -756,8 +969,12 @@ export const bookingModel = {
         });
 
         if (otherActiveBooking === 0) {
-          await tx.driver.update({
-            where: { id: booking.driverId },
+          await tx.driver.updateMany({
+            where: {
+              id: booking.driverId,
+              readiness: DriverReadiness.SEDANG_TUGAS,
+              isActive: true,
+            },
             data: { readiness: DriverReadiness.SIAGA },
           });
         }
@@ -873,8 +1090,18 @@ export const bookingModel = {
     actorRole: string;
   }) {
     return db.$transaction(async (tx) => {
-      const booking = await tx.booking.findFirst({
+      const bookingRef = await tx.booking.findFirst({
         where: { OR: [{ id: input.id }, { bookingCode: input.id }] },
+        select: { id: true },
+      });
+      if (!bookingRef) return null;
+
+      await tx.$queryRaw`
+        SELECT id FROM bookings WHERE id = ${bookingRef.id} FOR UPDATE
+      `;
+
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingRef.id },
         include: { vehicle: true, customer: true },
       });
 
@@ -890,10 +1117,23 @@ export const bookingModel = {
         return { kind: 'not_assignable' as const, booking };
       }
 
-      const driver = await tx.driver.findFirst({
+      const driverRef = await tx.driver.findFirst({
         where: { OR: [{ id: input.driverId }, { externalId: input.driverId }] },
+        select: { id: true },
       });
+      if (!driverRef) return { kind: 'driver_not_found' as const, booking };
 
+      // Kunci seluruh baris driver terkait secara terurut naik agar bebas deadlock saat tukar supir.
+      const driverIdsToLock = Array.from(
+        new Set([driverRef.id, booking.driverId].filter((id): id is string => Boolean(id))),
+      ).sort();
+      if (driverIdsToLock.length > 0) {
+        await tx.$queryRaw`
+          SELECT id FROM drivers WHERE id IN (${Prisma.join(driverIdsToLock)}) ORDER BY id ASC FOR UPDATE
+        `;
+      }
+
+      const driver = await tx.driver.findUnique({ where: { id: driverRef.id } });
       if (!driver) return { kind: 'driver_not_found' as const, booking };
       if (!driver.isActive) return { kind: 'driver_inactive' as const, booking, driver };
       if (driver.readiness === DriverReadiness.LIBUR) {
@@ -931,9 +1171,7 @@ export const bookingModel = {
         data: { readiness: DriverReadiness.SEDANG_TUGAS },
       });
 
-      /* Supir yang diganti harus dilepas. Tanpa ini, supir itu tetap SEDANG_TUGAS
-         selamanya sehingga hilang dari daftar supir siaga walaupun tidak lagi
-         memegang pesanan apa pun. */
+      /* Supir yang diganti harus dilepas secara kondisional agar status LIBUR/nonaktif tetap aman. */
       if (driverLamaId && driverLamaId !== driver.id) {
         const sisaPesanan = await tx.booking.count({
           where: {
@@ -943,8 +1181,12 @@ export const bookingModel = {
         });
 
         if (sisaPesanan === 0) {
-          await tx.driver.update({
-            where: { id: driverLamaId },
+          await tx.driver.updateMany({
+            where: {
+              id: driverLamaId,
+              readiness: DriverReadiness.SEDANG_TUGAS,
+              isActive: true,
+            },
             data: { readiness: DriverReadiness.SIAGA },
           });
         }
@@ -1002,9 +1244,28 @@ export const bookingModel = {
     actorUserId: string;
   }) {
     return db.$transaction(async (tx) => {
-      const booking = await tx.booking.findFirst({
+      const bookingRef = await tx.booking.findFirst({
         where: { OR: [{ id: input.bookingId }, { bookingCode: input.bookingId }] },
-        select: { id: true, bookingCode: true, status: true },
+        select: { id: true },
+      });
+
+      if (!bookingRef) return { kind: 'not_found' as const };
+
+      await tx.$queryRaw`
+        SELECT id FROM bookings WHERE id = ${bookingRef.id} FOR UPDATE
+      `;
+
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingRef.id },
+        select: {
+          id: true,
+          bookingCode: true,
+          status: true,
+          startDateTime: true,
+          endDateTime: true,
+          rentalType: true,
+          vehicle: { select: { pricePerDay: true } },
+        },
       });
 
       if (!booking) return { kind: 'not_found' as const };
@@ -1015,6 +1276,31 @@ export const bookingModel = {
          di layar pelanggan berbeda. */
       if (booking.status !== BookingStatus.PENDING_CONFIRMATION) {
         return { kind: 'wrong_stage' as const, status: booking.status };
+      }
+
+      if (input.arah === 'KURANG') {
+        const barisAktif = await tx.bookingLineItem.findMany({
+          where: { bookingId: booking.id, dibatalkanPada: null },
+          select: { nominal: true, arah: true, dibatalkanPada: true },
+        });
+        const komponen = hitungKomponenTarif({
+          pricePerDay: booking.vehicle.pricePerDay,
+          start: booking.startDateTime,
+          end: booking.endDateTime,
+          rentalType: booking.rentalType,
+          driverDailyRate: await getDriverDailyRate(tx),
+        });
+        const totalSesudah = hitungTotalFinal(komponen.subtotal, [
+          ...barisAktif.map((item) => ({
+            nominal: Number(item.nominal),
+            arah: item.arah,
+            dibatalkanPada: item.dibatalkanPada,
+          })),
+          { nominal: input.nominal, arah: input.arah, dibatalkanPada: null },
+        ]);
+        if (totalSesudah <= 0) {
+          return { kind: 'invalid_total' as const, totalSesudah };
+        }
       }
 
       const item = await tx.bookingLineItem.create({
@@ -1051,23 +1337,40 @@ export const bookingModel = {
   },
 
   /**
-   * Membatalkan penyesuaian biaya.
-   *
-   * Barisnya TIDAK dihapus. Penyesuaian yang sudah pernah menagih pelanggan harus
-   * tetap bisa ditelusuri setelah dibatalkan, jadi yang diisi adalah
-   * `dibatalkanPada`. Pembatalan kedua kalinya ditolak supaya jejaknya tidak
-   * tertimpa.
+   * Membatalkan penyesuaian biaya secara aman terhadap kepemilikan booking & total akhir.
    */
-  cancelLineItem(input: { lineItemId: string; actorUserId: string }) {
+  cancelLineItem(input: { bookingId: string; lineItemId: string; actorUserId: string }) {
     return db.$transaction(async (tx) => {
+      const bookingRef = await tx.booking.findFirst({
+        where: { OR: [{ id: input.bookingId }, { bookingCode: input.bookingId }] },
+        select: { id: true },
+      });
+      if (!bookingRef) return { kind: 'not_found' as const };
+
+      await tx.$queryRaw`
+        SELECT id FROM bookings WHERE id = ${bookingRef.id} FOR UPDATE
+      `;
+
       const item = await tx.bookingLineItem.findUnique({
         where: { id: input.lineItemId },
         include: {
-          booking: { select: { id: true, bookingCode: true, status: true } },
+          booking: {
+            select: {
+              id: true,
+              bookingCode: true,
+              status: true,
+              startDateTime: true,
+              endDateTime: true,
+              rentalType: true,
+              vehicle: { select: { pricePerDay: true } },
+            },
+          },
         },
       });
 
-      if (!item) return { kind: 'not_found' as const };
+      if (!item || item.bookingId !== bookingRef.id) {
+        return { kind: 'not_found' as const };
+      }
       if (item.dibatalkanPada) return { kind: 'already_cancelled' as const };
 
       /* Sama seperti penambahan: setelah tarif ditetapkan, totalnya sudah
@@ -1075,6 +1378,35 @@ export const bookingModel = {
          mengubah angka yang ditagihkan. */
       if (item.booking.status !== BookingStatus.PENDING_CONFIRMATION) {
         return { kind: 'wrong_stage' as const, status: item.booking.status };
+      }
+
+      if (item.arah === 'TAMBAH') {
+        const barisAktifLain = await tx.bookingLineItem.findMany({
+          where: {
+            bookingId: item.booking.id,
+            dibatalkanPada: null,
+            id: { not: item.id },
+          },
+          select: { nominal: true, arah: true, dibatalkanPada: true },
+        });
+        const komponen = hitungKomponenTarif({
+          pricePerDay: item.booking.vehicle.pricePerDay,
+          start: item.booking.startDateTime,
+          end: item.booking.endDateTime,
+          rentalType: item.booking.rentalType,
+          driverDailyRate: await getDriverDailyRate(tx),
+        });
+        const totalSesudah = hitungTotalFinal(
+          komponen.subtotal,
+          barisAktifLain.map((b) => ({
+            nominal: Number(b.nominal),
+            arah: b.arah,
+            dibatalkanPada: b.dibatalkanPada,
+          })),
+        );
+        if (totalSesudah <= 0) {
+          return { kind: 'invalid_total' as const, totalSesudah };
+        }
       }
 
       const updated = await tx.bookingLineItem.update({
@@ -1128,10 +1460,11 @@ export const bookingModel = {
 
     for (const booking of kedaluwarsa) {
       try {
-        await db.$transaction(async (tx) => {
-          /* Dibaca ulang di dalam transaksi: pelanggan bisa saja mengunggah
-             berkas tepat saat sapuan berjalan, dan berkas itu mengubah keadaan
-             tenggat menjadi PAUSED. */
+        const didCancel = await db.$transaction(async (tx) => {
+          await tx.$queryRaw`
+            SELECT id FROM bookings WHERE id = ${booking.id} FOR UPDATE
+          `;
+
           const terkini = await tx.booking.findUnique({
             where: { id: booking.id },
             select: {
@@ -1152,11 +1485,15 @@ export const bookingModel = {
             (terkini.status !== BookingStatus.CREATED &&
               terkini.status !== BookingStatus.PENDING_CONFIRMATION)
           ) {
-            return;
+            return false;
           }
 
-          await tx.booking.update({
-            where: { id: booking.id },
+          const updated = await tx.booking.updateMany({
+            where: {
+              id: booking.id,
+              status: terkini.status,
+              documentDeadlineState: DocumentDeadlineState.RUNNING,
+            },
             data: {
               status: BookingStatus.CANCELLED,
               documentDeadlineState: DocumentDeadlineState.NONE,
@@ -1164,6 +1501,7 @@ export const bookingModel = {
               adminDeadlineAt: null,
             },
           });
+          if (updated.count !== 1) return false;
 
           await tx.bookingStatusHistory.create({
             data: {
@@ -1185,8 +1523,12 @@ export const bookingModel = {
             });
 
             if (supirMasihDipakai === 0) {
-              await tx.driver.update({
-                where: { id: terkini.driverId },
+              await tx.driver.updateMany({
+                where: {
+                  id: terkini.driverId,
+                  readiness: DriverReadiness.SEDANG_TUGAS,
+                  isActive: true,
+                },
                 data: { readiness: DriverReadiness.SIAGA },
               });
             }
@@ -1225,13 +1567,16 @@ export const bookingModel = {
             },
           });
 
-          dibatalkan += 1;
+          return true;
         });
 
-        await ticketModel.closeTicketsForBooking(
-          booking.id,
-          'Tiket bantuan pesanan ditutup otomatis karena pesanan telah dibatalkan.',
-        );
+        if (didCancel) {
+          dibatalkan += 1;
+          await ticketModel.closeTicketsForBooking(
+            booking.id,
+            'Tiket bantuan pesanan ditutup otomatis karena pesanan telah dibatalkan.',
+          );
+        }
       } catch (error) {
         // eslint-disable-next-line no-console
         console.error(`[BookingDeadline] Gagal membatalkan ${booking.bookingCode}:`, error);
@@ -1264,6 +1609,7 @@ export const bookingModel = {
         const hasil = await bookingModel.updateStatusWithHistoryAndAudit({
           id: booking.id,
           nextStatus: BookingStatus.CANCELLED,
+          expectedCurrentStatus: BookingStatus.PENDING_CONFIRMATION,
           note: 'Dibatalkan otomatis: admin tidak menetapkan tarif dalam 24 jam.',
           actorUserId: null,
           actor: BookingStatusActor.SYSTEM,
@@ -1275,6 +1621,143 @@ export const bookingModel = {
       } catch (error) {
         // eslint-disable-next-line no-console
         console.error(`[BookingLifecycle] Gagal membatalkan ${booking.bookingCode}:`, error);
+      }
+    }
+
+    return dibatalkan;
+  },
+
+  /**
+   * Menyapu pesanan CONFIRMED tanpa baris tagihan Payment lebih dari 24 jam
+   * (mis. pelanggan mengabaikan atau gagal inisiasi pembayaran) agar armada tidak
+   * terkunci selamanya.
+   */
+  async expireZombieConfirmedBookings(now: Date = new Date()): Promise<number> {
+    const cutoff = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const kandidat = await db.booking.findMany({
+      where: {
+        status: BookingStatus.CONFIRMED,
+        payment: null,
+        updatedAt: { lt: cutoff },
+      },
+      select: { id: true, bookingCode: true },
+    });
+
+    let dibatalkan = 0;
+
+    for (const booking of kandidat) {
+      try {
+        const didCancel = await db.$transaction(async (tx) => {
+          await tx.$queryRaw`
+            SELECT id FROM bookings WHERE id = ${booking.id} FOR UPDATE
+          `;
+
+          const terkini = await tx.booking.findUnique({
+            where: { id: booking.id },
+            select: {
+              id: true,
+              bookingCode: true,
+              status: true,
+              updatedAt: true,
+              driverId: true,
+              vehicleId: true,
+              payment: { select: { id: true } },
+            },
+          });
+
+          if (
+            !terkini ||
+            terkini.status !== BookingStatus.CONFIRMED ||
+            terkini.payment !== null ||
+            terkini.updatedAt >= cutoff
+          ) {
+            return false;
+          }
+
+          const updated = await tx.booking.updateMany({
+            where: { id: terkini.id, status: BookingStatus.CONFIRMED },
+            data: {
+              status: BookingStatus.CANCELLED,
+              documentDeadlineState: DocumentDeadlineState.NONE,
+              documentDeadlineAt: null,
+              adminDeadlineAt: null,
+            },
+          });
+          if (updated.count !== 1) return false;
+
+          await tx.bookingStatusHistory.create({
+            data: {
+              bookingId: terkini.id,
+              fromStatus: BookingStatus.CONFIRMED,
+              toStatus: BookingStatus.CANCELLED,
+              actor: BookingStatusActor.SYSTEM,
+              note: 'Dibatalkan otomatis: tagihan pembayaran tidak pernah dibuat dalam 24 jam setelah tarif ditetapkan.',
+            },
+          });
+
+          if (terkini.driverId) {
+            const supirMasihDipakai = await tx.booking.count({
+              where: {
+                driverId: terkini.driverId,
+                id: { not: terkini.id },
+                status: { in: BOOKING_BLOCKING_STATUSES },
+              },
+            });
+            if (supirMasihDipakai === 0) {
+              await tx.driver.updateMany({
+                where: {
+                  id: terkini.driverId,
+                  readiness: DriverReadiness.SEDANG_TUGAS,
+                  isActive: true,
+                },
+                data: { readiness: DriverReadiness.SIAGA },
+              });
+            }
+          }
+
+          const armadaMasihDipakai = await tx.booking.count({
+            where: {
+              vehicleId: terkini.vehicleId,
+              id: { not: terkini.id },
+              status: { in: ACTIVE_BOOKING_STATUSES },
+            },
+          });
+          if (armadaMasihDipakai === 0) {
+            await tx.vehicle.updateMany({
+              where: {
+                id: terkini.vehicleId,
+                operationalStatus: OperationalStatus.BOOKED,
+              },
+              data: { operationalStatus: OperationalStatus.AVAILABLE },
+            });
+          }
+
+          await tx.auditLog.create({
+            data: {
+              actorId: null,
+              action: 'EXPIRE_ZOMBIE_CONFIRMED_BOOKING',
+              entityType: 'Booking',
+              entityId: terkini.id,
+              metadata: {
+                bookingCode: terkini.bookingCode,
+                cutoff: cutoff.toISOString(),
+              },
+            },
+          });
+
+          return true;
+        });
+
+        if (didCancel) {
+          dibatalkan += 1;
+          await ticketModel.closeTicketsForBooking(
+            booking.id,
+            'Tiket bantuan pesanan ditutup otomatis karena pesanan telah dibatalkan.',
+          );
+        }
+      } catch (error) {
+        // eslint-disable-next-line no-console
+        console.error(`[BookingLifecycle] Gagal membatalkan zombie ${booking.bookingCode}:`, error);
       }
     }
 
@@ -1353,10 +1836,15 @@ export const bookingModel = {
 
     for (const tagihan of kedaluwarsa) {
       try {
-        await db.$transaction(async (tx) => {
-          /* Dibaca ulang di dalam transaksi: pelanggan bisa saja mengunggah bukti
-             transfer tepat saat sapuan berjalan, dan unggahan itu mengubah status
-             menjadi PENDING_VERIFICATION. */
+        const didCancel = await db.$transaction(async (tx) => {
+          // Urutan lock konsisten: bookings -> payments
+          await tx.$queryRaw`
+            SELECT id FROM bookings WHERE id = ${tagihan.bookingId} FOR UPDATE
+          `;
+          await tx.$queryRaw`
+            SELECT id FROM payments WHERE id = ${tagihan.id} FOR UPDATE
+          `;
+
           const terkini = await tx.payment.findUnique({
             where: { id: tagihan.id },
             select: {
@@ -1384,11 +1872,14 @@ export const bookingModel = {
             terkini.expiresAt >= now ||
             CLOSED_BOOKING_STATUSES.includes(terkini.booking.status)
           ) {
-            return;
+            return false;
           }
 
-          await tx.payment.update({
-            where: { id: terkini.id },
+          const payUpdated = await tx.payment.updateMany({
+            where: {
+              id: terkini.id,
+              status: { in: [PaymentStatus.UNPAID, PaymentStatus.FAILED] },
+            },
             data: {
               status: PaymentStatus.FAILED,
               notes: terkini.notes
@@ -1396,12 +1887,14 @@ export const bookingModel = {
                 : 'Kedaluwarsa otomatis: batas waktu pembayaran terlewati.',
             },
           });
+          if (payUpdated.count !== 1) return false;
 
           const pesanan = terkini.booking;
+          let bookingCancelled = false;
 
           if (!CLOSED_BOOKING_STATUSES.includes(pesanan.status)) {
-            await tx.booking.update({
-              where: { id: pesanan.id },
+            const bUpdated = await tx.booking.updateMany({
+              where: { id: pesanan.id, status: pesanan.status },
               data: {
                 status: BookingStatus.CANCELLED,
                 documentDeadlineState: DocumentDeadlineState.NONE,
@@ -1410,49 +1903,56 @@ export const bookingModel = {
               },
             });
 
-            await tx.bookingStatusHistory.create({
-              data: {
-                bookingId: pesanan.id,
-                fromStatus: pesanan.status,
-                toStatus: BookingStatus.CANCELLED,
-                actor: BookingStatusActor.SYSTEM,
-                note: 'Dibatalkan otomatis: pembayaran tidak diselesaikan sebelum batas waktu.',
-              },
-            });
-
-            if (pesanan.driverId) {
-              const supirMasihDipakai = await tx.booking.count({
-                where: {
-                  driverId: pesanan.driverId,
-                  id: { not: pesanan.id },
-                  status: { in: BOOKING_BLOCKING_STATUSES },
+            if (bUpdated.count === 1) {
+              bookingCancelled = true;
+              await tx.bookingStatusHistory.create({
+                data: {
+                  bookingId: pesanan.id,
+                  fromStatus: pesanan.status,
+                  toStatus: BookingStatus.CANCELLED,
+                  actor: BookingStatusActor.SYSTEM,
+                  note: 'Dibatalkan otomatis: pembayaran tidak diselesaikan sebelum batas waktu.',
                 },
               });
 
-              if (supirMasihDipakai === 0) {
-                await tx.driver.update({
-                  where: { id: pesanan.driverId },
-                  data: { readiness: DriverReadiness.SIAGA },
+              if (pesanan.driverId) {
+                const supirMasihDipakai = await tx.booking.count({
+                  where: {
+                    driverId: pesanan.driverId,
+                    id: { not: pesanan.id },
+                    status: { in: BOOKING_BLOCKING_STATUSES },
+                  },
+                });
+
+                if (supirMasihDipakai === 0) {
+                  await tx.driver.updateMany({
+                    where: {
+                      id: pesanan.driverId,
+                      readiness: DriverReadiness.SEDANG_TUGAS,
+                      isActive: true,
+                    },
+                    data: { readiness: DriverReadiness.SIAGA },
+                  });
+                }
+              }
+
+              const armadaMasihDipakai = await tx.booking.count({
+                where: {
+                  vehicleId: pesanan.vehicleId,
+                  id: { not: pesanan.id },
+                  status: { in: ACTIVE_BOOKING_STATUSES },
+                },
+              });
+
+              if (armadaMasihDipakai === 0) {
+                await tx.vehicle.updateMany({
+                  where: {
+                    id: pesanan.vehicleId,
+                    operationalStatus: OperationalStatus.BOOKED,
+                  },
+                  data: { operationalStatus: OperationalStatus.AVAILABLE },
                 });
               }
-            }
-
-            const armadaMasihDipakai = await tx.booking.count({
-              where: {
-                vehicleId: pesanan.vehicleId,
-                id: { not: pesanan.id },
-                status: { in: ACTIVE_BOOKING_STATUSES },
-              },
-            });
-
-            if (armadaMasihDipakai === 0) {
-              await tx.vehicle.updateMany({
-                where: {
-                  id: pesanan.vehicleId,
-                  operationalStatus: OperationalStatus.BOOKED,
-                },
-                data: { operationalStatus: OperationalStatus.AVAILABLE },
-              });
             }
           }
 
@@ -1470,13 +1970,16 @@ export const bookingModel = {
             },
           });
 
-          dibatalkan += 1;
+          return bookingCancelled;
         });
 
-        await ticketModel.closeTicketsForBooking(
-          tagihan.bookingId,
-          'Tiket bantuan pesanan ditutup otomatis karena pesanan telah dibatalkan.',
-        );
+        if (didCancel) {
+          dibatalkan += 1;
+          await ticketModel.closeTicketsForBooking(
+            tagihan.bookingId,
+            'Tiket bantuan pesanan ditutup otomatis karena pesanan telah dibatalkan.',
+          );
+        }
       } catch (error) {
         // eslint-disable-next-line no-console
         console.error(`[BookingLifecycle] Gagal membatalkan tagihan ${tagihan.id}:`, error);
@@ -1506,7 +2009,7 @@ export const bookingModel = {
     const hasil = await db.vehicle.updateMany({
       where: {
         operationalStatus: OperationalStatus.BOOKED,
-        bookings: { none: { status: { in: BOOKING_BLOCKING_STATUSES } } },
+        bookings: { none: { status: { in: ACTIVE_BOOKING_STATUSES } } },
       },
       data: { operationalStatus: OperationalStatus.AVAILABLE },
     });

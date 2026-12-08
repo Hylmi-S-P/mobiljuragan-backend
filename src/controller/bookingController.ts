@@ -1,11 +1,9 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { z } from 'zod';
-import { db } from '../db.js';
 import { bookingModel } from '../model/bookingModel.js';
 import { refundModel } from '../model/refundModel.js';
-import { BookingStatus, BookingStatusActor, OperationalStatus, RefundStatus, UserRole } from '../generated/prisma/client.js';
+import { BookingStatus, BookingStatusActor, UserRole } from '../generated/prisma/client.js';
 import { AppError, sendSuccess } from '../lib/response.js';
-import { generateBookingCode } from '../lib/bookingCode.js';
 import { deskripsikanTenggat } from '../lib/documentDeadline.js';
 import { computeBookingBlockers, MAKS_PESANAN_AKTIF_PER_NOMOR, resolveBookingSubStage } from '../lib/bookingStage.js';
 import { segarkanTautanPrivat } from '../lib/mediaService.js';
@@ -156,64 +154,10 @@ export const bookingController = {
         );
       }
 
-      /* Satu nomor hanya boleh memegang sejumlah pesanan hidup. Setiap pesanan
-         hidup menahan satu unit armada dari katalog, jadi nomor yang menumpuk
-         pesanan tanpa membayar bisa mengosongkan katalog untuk pelanggan lain. */
-      const pesananAktif = req.user!.phoneNumber
-        ? await bookingModel.countActiveBookingsByPhone(req.user!.phoneNumber)
-        : 0;
-      if (pesananAktif >= MAKS_PESANAN_AKTIF_PER_NOMOR) {
-        throw new AppError(
-          'BOOKING_ACTIVE_LIMIT_REACHED',
-          `Nomor ini sudah memegang ${pesananAktif} pesanan yang belum selesai. Selesaikan atau batalkan salah satunya dulu sebelum memesan lagi (maksimal ${MAKS_PESANAN_AKTIF_PER_NOMOR} pesanan aktif).`,
-          409,
-        );
-      }
-
-      const vehicle = await bookingModel.findVehicleByIdOrExternalId(payload.vehicleId);
-
-      if (!vehicle) {
-        throw new AppError(
-          'VEHICLE_NOT_FOUND',
-          `Armada dengan pengenal '${payload.vehicleId}' tidak ditemukan.`,
-          404,
-        );
-      }
-
-      if (vehicle.operationalStatus !== OperationalStatus.AVAILABLE) {
-        throw new AppError(
-          'BOOKING_VEHICLE_UNAVAILABLE',
-          `Armada '${vehicle.name}' sedang dalam status operasional ${vehicle.operationalStatus} dan tidak dapat disewa.`,
-          409,
-        );
-      }
-
-      // Hanya pesanan berstatus aktif yang dihitung bentrok jadwal.
-      const conflictingBooking = await bookingModel.findVehicleScheduleConflict(
-        vehicle.id,
-        start,
-        end,
-      );
-      if (conflictingBooking) {
-        throw new AppError(
-          'BOOKING_VEHICLE_UNAVAILABLE',
-          `Armada '${vehicle.name}' sudah terpesan pada jadwal tersebut. Silakan pilih armada lain atau sesuaikan tanggal sewa.`,
-          409,
-        );
-      }
-
-      let bookingCode = generateBookingCode();
-      let isDuplicate = await bookingModel.findByBookingCode(bookingCode);
-      while (isDuplicate) {
-        bookingCode = generateBookingCode();
-        isDuplicate = await bookingModel.findByBookingCode(bookingCode);
-      }
-
-      // Pesanan dan riwayat status awalnya disimpan dalam satu transaksi.
-      const booking = await bookingModel.createWithHistory({
-        bookingCode,
+      const booking = await bookingModel.createAtomically({
         customerId,
-        vehicleId: vehicle.id,
+        vehicleIdentifier: payload.vehicleId,
+        maxActiveBookings: MAKS_PESANAN_AKTIF_PER_NOMOR,
         start,
         end,
         rentalType: payload.rentalType,
@@ -288,12 +232,19 @@ export const bookingController = {
         );
       }
 
+      const quotedAmount =
+        booking.quotedAmount !== null && booking.quotedAmount !== undefined
+          ? Math.round(Number(booking.quotedAmount))
+          : null;
+      const finalAmount =
+        booking.finalAmount !== null && booking.finalAmount !== undefined
+          ? Math.round(Number(booking.finalAmount))
+          : null;
+
       sendSuccess(res, {
         ...booking,
-        quotedAmount:
-          booking.quotedAmount !== null && booking.quotedAmount !== undefined
-            ? Math.round(Number(booking.quotedAmount))
-            : null,
+        quotedAmount: finalAmount ?? quotedAmount,
+        finalAmount,
         deadline: deskripsikanTenggat({
           state: booking.documentDeadlineState,
           deadlineAt: booking.documentDeadlineAt,
@@ -395,14 +346,24 @@ export const bookingController = {
         );
       }
 
-      const noteText = reason?.trim() ? `Dibatalkan oleh pemesan: ${reason.trim()}` : 'Dibatalkan oleh pemesan.';
+      const cancelActor =
+        customer.role === UserRole.SUPER_ADMIN
+          ? BookingStatusActor.SUPER_ADMIN
+          : customer.role === UserRole.ADMIN
+            ? BookingStatusActor.ADMIN
+            : BookingStatusActor.CUSTOMER;
+      const cancelLabel =
+        cancelActor === BookingStatusActor.CUSTOMER
+          ? 'Dibatalkan oleh pemesan'
+          : 'Dibatalkan oleh admin';
+      const noteText = reason?.trim() ? `${cancelLabel}: ${reason.trim()}` : `${cancelLabel}.`;
 
       const result = await bookingModel.updateStatusWithHistoryAndAudit({
         id: booking.id,
         nextStatus: BookingStatus.CANCELLED,
         note: noteText,
         actorUserId: customer.userId,
-        actor: BookingStatusActor.CUSTOMER,
+        actor: cancelActor,
         actorFullName: customer.fullName,
         actorRole: customer.role,
         refundAccount,
@@ -457,40 +418,12 @@ export const bookingController = {
         );
       }
 
-      if (booking.refund.status === RefundStatus.SELESAI) {
-        throw new AppError(
-          'REFUND_ALREADY_SETTLED',
-          'Pengembalian dana pesanan ini sudah ditransfer kantor.',
-          409,
-        );
-      }
-
-      const shouldMoveToDiproses =
-        booking.refund.danaTerverifikasi === true &&
-        booking.refund.status === RefundStatus.MENUNGGU;
-
-      const updated = await refundModel.update(booking.refund.id, {
-        namaBank: refundAccount.bankName,
-        nomorRekening: refundAccount.accountNumber,
-        namaPemilik: refundAccount.accountHolderName,
-        ...(shouldMoveToDiproses ? { status: RefundStatus.DIPROSES } : {}),
-      });
-
-      await db.auditLog.create({
-        data: {
-          actorId: customer.userId,
-          action: 'CLAIM_REFUND_ACCOUNT',
-          entityType: 'BookingRefund',
-          entityId: booking.refund.id,
-          metadata: {
-            bookingCode: updated.booking.bookingCode,
-            namaBank: refundAccount.bankName,
-            nomorRekening: refundAccount.accountNumber,
-            namaPemilik: refundAccount.accountHolderName,
-            previousStatus: booking.refund.status,
-            newStatus: updated.status,
-          },
-        },
+      const updated = await refundModel.claimAccountAtomic({
+        bookingId: booking.id,
+        bankName: refundAccount.bankName,
+        accountNumber: refundAccount.accountNumber,
+        accountHolderName: refundAccount.accountHolderName,
+        actorId: customer.userId,
       });
 
       sendSuccess(res, {

@@ -1,5 +1,5 @@
 import { db } from '../db.js';
-import { RentalType } from '../generated/prisma/client.js';
+import { Prisma, RentalType } from '../generated/prisma/client.js';
 import { AppError } from './response.js';
 
 /**
@@ -16,19 +16,21 @@ const CACHE_TTL_MS = 60_000;
 let cachedDriverDailyRate: { value: number; expiresAt: number } | null = null;
 
 /** Tarif jasa supir per hari yang berlaku untuk semua armada. */
-export async function getDriverDailyRate(): Promise<number> {
+export async function getDriverDailyRate(
+  client: Prisma.TransactionClient | typeof db = db,
+): Promise<number> {
   const sekarang = Date.now();
   if (cachedDriverDailyRate && sekarang < cachedDriverDailyRate.expiresAt) {
     return cachedDriverDailyRate.value;
   }
 
-  let pengaturan = await db.tariffSetting.findUnique({
+  let pengaturan = await client.tariffSetting.findUnique({
     where: { id: 'default' },
     select: { driverDailyRate: true },
   });
 
   if (!pengaturan) {
-    pengaturan = await db.tariffSetting.upsert({
+    pengaturan = await client.tariffSetting.upsert({
       where: { id: 'default' },
       update: {},
       create: { id: 'default' },

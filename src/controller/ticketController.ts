@@ -345,6 +345,13 @@ export const ticketController = {
       }
 
       const updated = await ticketModel.assignTo(id, actor.userId);
+      if (!updated.berhasil) {
+        throw new AppError(
+          'TICKET_ASSIGNED_TO_OTHER',
+          'Tiket ini baru saja diambil oleh admin lain.',
+          409,
+        );
+      }
       sendSuccess(res, { assignedAdminId: updated.assignedAdminId, assignedAt: updated.assignedAt });
     } catch (error) {
       next(error);
@@ -491,16 +498,17 @@ export const ticketController = {
       validateTicketText(title, description);
 
       const category = parseTicketCategory(req.body?.category as string | undefined);
-      const ticketNumber = await ticketModel.nextTicketNumber(new Date());
 
-      const created = await ticketModel.create({
-        ticketNumber,
-        title,
-        description,
-        category,
-        // Tanpa customerId, tiket dicatat atas nama staf yang membuatnya.
-        customer: { connect: { id: customerId ?? actor.userId } },
-      });
+      const created = await ticketModel.createWithRetry((ticketNumber) =>
+        ticketModel.create({
+          ticketNumber,
+          title,
+          description,
+          category,
+          // Tanpa customerId, tiket dicatat atas nama staf yang membuatnya.
+          customer: { connect: { id: customerId ?? actor.userId } },
+        }),
+      );
 
       sendSuccess(res, created, 201);
     } catch (error) {
@@ -597,23 +605,25 @@ export const ticketController = {
       validateTicketText(title, description);
 
       const category = parseTicketCategory(req.body?.category as string | undefined);
-      const ticketNumber = await ticketModel.nextTicketNumber(new Date());
 
-      const created = await ticketModel.create({
-        ticketNumber,
-        title,
-        description,
-        category,
-        customer: { connect: { id: actor.userId } },
-        handledBy: TicketHandler.AI,
-        messages: {
-          create: {
-            sender: { connect: { id: actor.userId } },
-            body: description,
-            isCustomer: true,
+      const created = await ticketModel.createWithRetry((ticketNumber) =>
+        ticketModel.create({
+          ticketNumber,
+          title,
+          description,
+          category,
+          customer: { connect: { id: actor.userId } },
+          handledBy: TicketHandler.AI,
+          messages: {
+            create: {
+              sender: { connect: { id: actor.userId } },
+              body: description,
+              isCustomer: true,
+              sequence: 1,
+            },
           },
-        },
-      });
+        }),
+      );
 
       sendSuccess(res, created, 201);
     } catch (error) {
@@ -678,16 +688,10 @@ export const ticketController = {
         );
       }
 
-      const terbuka = await ticketModel.findOpenByBooking(booking.id, booking.customerId);
-      if (terbuka) {
-        sendSuccess(res, { ...terbuka, dipakaiUlang: true }, 200);
-        return;
-      }
-
       const judul = `Bantuan pesanan ${booking.bookingCode}`.slice(0, MAKS_PANJANG_JUDUL);
       const pembuka = susunPesanPembukaBantuan(booking);
 
-      const created = await ticketModel.createForBooking({
+      const { ticket, reused } = await ticketModel.createOrReuseForBooking({
         customerId: booking.customerId,
         bookingId: booking.id,
         title: judul,
@@ -696,10 +700,15 @@ export const ticketController = {
         openingMessage: pembuka,
       });
 
+      if (reused) {
+        sendSuccess(res, { ...ticket, dipakaiUlang: true }, 200);
+        return;
+      }
+
       /* Dibaca ulang lewat `findById`: pelanggan harus langsung melihat pesan
          pembuka di layar, dan respons pembuatan tiket tidak memuat percakapan. */
-      const lengkap = await ticketModel.findById(created.id);
-      sendSuccess(res, { ...(lengkap ?? created), dipakaiUlang: false }, 201);
+      const lengkap = await ticketModel.findById(ticket.id);
+      sendSuccess(res, { ...(lengkap ?? ticket), dipakaiUlang: false }, 201);
     } catch (error) {
       next(error);
     }
@@ -727,27 +736,19 @@ export const ticketController = {
           MAKS_PANJANG_JUDUL,
         );
 
-      // Sesi yang masih berjalan dipakai ulang, supaya tidak menumpuk tiket baru
-      // setiap kali pelanggan mengirim satu pertanyaan.
-      const sesiBerjalan = await ticketModel.findOpenAiSession(actor.userId);
-      if (sesiBerjalan) {
-        sendSuccess(res, { ...sesiBerjalan, dipakaiUlang: true }, 200);
+      const category = parseTicketCategory(req.body?.category as string | undefined);
+      const { ticket, reused } = await ticketModel.createOrReuseAiSession({
+        customerId: actor.userId,
+        title: judulAwal,
+        category,
+      });
+
+      if (reused) {
+        sendSuccess(res, { ...ticket, dipakaiUlang: true }, 200);
         return;
       }
 
-      const ticketNumber = await ticketModel.nextTicketNumber(new Date());
-      const category = parseTicketCategory(req.body?.category as string | undefined);
-
-      const created = await ticketModel.create({
-        ticketNumber,
-        title: judulAwal,
-        description: 'Percakapan pelanggan dengan asisten AI MobilJuragan.',
-        category,
-        customer: { connect: { id: actor.userId } },
-        handledBy: TicketHandler.AI,
-      });
-
-      sendSuccess(res, { ...created, dipakaiUlang: false }, 201);
+      sendSuccess(res, { ...ticket, dipakaiUlang: false }, 201);
     } catch (error) {
       next(error);
     }

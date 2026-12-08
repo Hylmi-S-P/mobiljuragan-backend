@@ -311,7 +311,11 @@ export const passwordController = {
       });
 
       if (!terkirim) {
-        await authModel.batalkanPengirimanGagal(phoneNumber, kodeBaru.id);
+        await authModel.batalkanPengirimanGagal(
+          phoneNumber,
+          kodeBaru.id,
+          izin.previousLastSentAt ?? null,
+        );
         throw new AppError(
           'OTP_DELIVERY_FAILED',
           'Gagal mengirim kode OTP ke WhatsApp. Silakan coba beberapa saat lagi.',
@@ -400,8 +404,6 @@ export const passwordController = {
         );
       }
 
-      await authModel.tandaiKodeTerpakai(kodeAktif.id);
-
       const pelanggan = await profilModel.ambilPelanggan(phoneNumber);
       if (!pelanggan) {
         throw new AppError('INVALID_CREDENTIALS', 'Nomor atau kode tidak sesuai.', 401);
@@ -431,6 +433,15 @@ export const passwordController = {
         throw new AppError('PASSWORD_POLICY', ringkasan.message, 400, {
           rules: ringkasan.rules,
         });
+      }
+
+      const terpakai = await authModel.tandaiKodeTerpakai(kodeAktif.id);
+      if (!terpakai) {
+        throw new AppError(
+          'OTP_ALREADY_USED',
+          'Kode pemulihan sudah dipakai atau kedaluwarsa. Silakan minta kode baru.',
+          400,
+        );
       }
 
       const { tokenVersion } = await profilModel.simpanKataSandi({

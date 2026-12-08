@@ -6,6 +6,7 @@ import {
   type DriverRoute,
   type Prisma,
 } from '../generated/prisma/client.js';
+import { AppError } from '../lib/response.js';
 
 /**
  * Lapisan model untuk tabel `drivers`.
@@ -193,12 +194,44 @@ export const driverModel = {
 
   updateReadinessWithAudit(input: {
     id: string;
-    fromReadiness: DriverReadiness;
     toReadiness: DriverReadiness;
     note: string | null;
     actorId: string;
   }) {
     return db.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM drivers WHERE id = ${input.id} FOR UPDATE
+      `;
+      if (locked.length === 0) {
+        throw new AppError('DRIVER_NOT_FOUND', `Supir tidak ditemukan di roster.`, 404);
+      }
+
+      const driver = await tx.driver.findUnique({ where: { id: input.id } });
+      if (!driver) {
+        throw new AppError('DRIVER_NOT_FOUND', `Supir tidak ditemukan di roster.`, 404);
+      }
+      if (!driver.isActive) {
+        throw new AppError('DRIVER_INACTIVE', `Supir '${driver.fullName}' sudah nonaktif.`, 409);
+      }
+
+      const activeCount = await tx.booking.count({
+        where: {
+          driverId: driver.id,
+          status: { in: ACTIVE_BOOKING_STATUSES },
+        },
+      });
+      if (activeCount > 0 || driver.readiness === DriverReadiness.SEDANG_TUGAS) {
+        throw new AppError(
+          'DRIVER_ON_DUTY',
+          `Supir '${driver.fullName}' sedang bertugas, jadi kesiapannya belum bisa diubah.`,
+          409,
+        );
+      }
+
+      if (driver.readiness === input.toReadiness) {
+        return { record: driver, unchanged: true as const };
+      }
+
       const record = await tx.driver.update({
         where: { id: input.id },
         data: { readiness: input.toReadiness },
@@ -212,19 +245,54 @@ export const driverModel = {
           entityId: record.id,
           metadata: {
             externalId: record.externalId,
-            fromReadiness: input.fromReadiness,
+            fromReadiness: driver.readiness,
             toReadiness: input.toReadiness,
             note: input.note,
           },
         },
       });
 
-      return record;
+      return { record, unchanged: false as const };
     });
   },
 
   deactivateWithAudit(id: string, actorId: string) {
     return db.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM drivers WHERE id = ${id} FOR UPDATE
+      `;
+      if (locked.length === 0) {
+        throw new AppError('DRIVER_NOT_FOUND', `Supir tidak ditemukan di roster.`, 404);
+      }
+
+      const driver = await tx.driver.findUnique({ where: { id } });
+      if (!driver) {
+        throw new AppError('DRIVER_NOT_FOUND', `Supir tidak ditemukan di roster.`, 404);
+      }
+      if (!driver.isActive) {
+        throw new AppError(
+          'DRIVER_INACTIVE',
+          `Supir '${driver.fullName}' sudah nonaktif sebelumnya.`,
+          409,
+        );
+      }
+
+      const pesananBelumSelesai = await tx.booking.count({
+        where: {
+          driverId: driver.id,
+          status: {
+            notIn: [BookingStatus.COMPLETED, BookingStatus.CANCELLED, BookingStatus.REJECTED],
+          },
+        },
+      });
+      if (pesananBelumSelesai > 0) {
+        throw new AppError(
+          'DRIVER_ASSIGNED',
+          `Supir '${driver.fullName}' masih terikat ${pesananBelumSelesai} pesanan yang belum selesai, jadi belum bisa dinonaktifkan.`,
+          409,
+        );
+      }
+
       const record = await tx.driver.update({
         where: { id },
         data: { isActive: false, readiness: DriverReadiness.LIBUR },

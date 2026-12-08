@@ -57,7 +57,8 @@ export const adminFleetController = {
           startDateTime: b.startDateTime,
           endDateTime: b.endDateTime,
           tariffStatus: b.tariffStatus,
-          quotedAmount: b.quotedAmount,
+          quotedAmount: b.finalAmount ?? b.quotedAmount,
+          finalAmount: b.finalAmount,
         })),
       }));
 

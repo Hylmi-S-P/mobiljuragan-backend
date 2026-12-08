@@ -758,36 +758,39 @@ async function handleCreateSupportTicket(
     bookingIdToLink = foundBooking?.id ?? null;
   }
 
-  const ticketNumber = await ticketModel.nextTicketNumber(now);
-  const created = await db.$transaction(async (tx) => {
-    const ticket = await tx.supportTicket.create({
-      data: {
-        ticketNumber,
-        customer: { connect: { id: ctx.user!.userId } },
-        ...(bookingIdToLink ? { booking: { connect: { id: bookingIdToLink } } } : {}),
-        title: args.title.trim().slice(0, 160),
-        category,
-        description: args.description.trim().slice(0, 2000),
-        handledBy: TicketHandler.HUMAN,
-        handoverAt: now,
-        status: TicketStatus.OPEN,
-        lastActivityAt: now,
-      },
-    });
+  const created = await ticketModel.createWithRetry(
+    (ticketNumber) =>
+      db.$transaction(async (tx) => {
+        const ticket = await tx.supportTicket.create({
+          data: {
+            ticketNumber,
+            customer: { connect: { id: ctx.user!.userId } },
+            ...(bookingIdToLink ? { booking: { connect: { id: bookingIdToLink } } } : {}),
+            title: args.title.trim().slice(0, 160),
+            category,
+            description: args.description.trim().slice(0, 2000),
+            handledBy: TicketHandler.HUMAN,
+            handoverAt: now,
+            status: TicketStatus.OPEN,
+            lastActivityAt: now,
+          },
+        });
 
-    await tx.ticketMessage.create({
-      data: {
-        ticket: { connect: { id: ticket.id } },
-        sender: { connect: { id: ctx.user!.userId } },
-        body: args.description.trim().slice(0, 2000),
-        isCustomer: true,
-        isAi: false,
-        sequence: 1,
-      },
-    });
+        await tx.ticketMessage.create({
+          data: {
+            ticket: { connect: { id: ticket.id } },
+            sender: { connect: { id: ctx.user!.userId } },
+            body: args.description.trim().slice(0, 2000),
+            isCustomer: true,
+            isAi: false,
+            sequence: 1,
+          },
+        });
 
-    return ticket;
-  });
+        return ticket;
+      }),
+    now,
+  );
 
   publishTicketEvent({
     jenis: 'handover',

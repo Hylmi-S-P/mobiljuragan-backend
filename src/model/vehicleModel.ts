@@ -122,7 +122,8 @@ export const vehicleModel = {
     const { category, transmission, search, operationalStatus, startDate, endDate } = filter;
     const whereClause: Prisma.VehicleWhereInput = {};
 
-    // Filter status operasional (sertakan AVAILABLE, BOOKED, IN_SERVICE, MAINTENANCE agar status armada transparan)
+    // Filter status operasional: bila rentang tanggal diberikan, armada BOOKED atau
+    // IN_SERVICE yang sudah selesai sebelum jam mulai tetap boleh dipesan pada jadwal non-overlap.
     if (operationalStatus && operationalStatus !== 'ALL') {
       whereClause.operationalStatus = operationalStatus as OperationalStatus;
     } else if (!operationalStatus) {
@@ -162,9 +163,28 @@ export const vehicleModel = {
     }
 
     // Filter ketersediaan berdasarkan bentrok tanggal sewa dengan booking aktif
+    // serta status MAINTENANCE/UNAVAILABLE atau IN_SERVICE yang belum selesai saat mulai sewa.
     if (startDate && endDate) {
       const start = new Date(startDate);
       const end = new Date(endDate);
+
+      if (!operationalStatus || operationalStatus === 'ALL') {
+        whereClause.AND = [
+          ...(Array.isArray(whereClause.AND) ? whereClause.AND : []),
+          {
+            OR: [
+              { operationalStatus: OperationalStatus.AVAILABLE },
+              { operationalStatus: OperationalStatus.BOOKED },
+              {
+                AND: [
+                  { operationalStatus: OperationalStatus.IN_SERVICE },
+                  { serviceExpectedDoneAt: { not: null, lte: start } },
+                ],
+              },
+            ],
+          },
+        ];
+      }
 
       whereClause.bookings = {
         none: {

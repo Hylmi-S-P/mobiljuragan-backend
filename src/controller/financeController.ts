@@ -3,6 +3,13 @@ import { Prisma } from '../generated/prisma/client.js';
 import { db } from '../db.js';
 import { logger } from '../logger.js';
 import { sendError } from '../lib/response.js';
+import {
+  akhirBulanWit,
+  awalBulanWit,
+  geserBulanKalender,
+  komponenTanggalWit,
+  WIT_OFFSET_MINUTES,
+} from '../lib/waktuWit.js';
 
 type BookingAggregateRow = {
   vehicleId: string;
@@ -69,25 +76,26 @@ export async function getFinanceSummary(req: Request, res: Response): Promise<vo
     }
     const jumlahBulan: JumlahBulan = bulanDiminta ?? BULAN_GRAFIK_DEFAULT;
 
-    // Buat batasan tanggal opsional sesuai parameter filter
+    // Buat batasan tanggal opsional sesuai kalender Merauke (WIT / UTC+9).
     let dateFilter: { gte?: Date; lte?: Date } | undefined;
     const now = new Date();
+    const witNow = komponenTanggalWit(now);
 
     if (range === 'month' || range === '1m') {
-      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-      dateFilter = { gte: startOfMonth };
+      dateFilter = { gte: awalBulanWit(witNow.year, witNow.month, 0) };
     } else if (range === '3m') {
-      dateFilter = { gte: new Date(now.getFullYear(), now.getMonth() - 2, 1) };
+      dateFilter = { gte: awalBulanWit(witNow.year, witNow.month, -2) };
     } else if (range === '6m') {
-      dateFilter = { gte: new Date(now.getFullYear(), now.getMonth() - 5, 1) };
+      dateFilter = { gte: awalBulanWit(witNow.year, witNow.month, -5) };
     } else if (range === '12m') {
-      dateFilter = { gte: new Date(now.getFullYear(), now.getMonth() - 11, 1) };
+      dateFilter = { gte: awalBulanWit(witNow.year, witNow.month, -11) };
     } else if (range === 'year') {
-      dateFilter = { gte: new Date(now.getFullYear(), 0, 1) };
+      dateFilter = { gte: awalBulanWit(witNow.year, 1, 0) };
     } else if (range === 'last_month') {
-      const startOfLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-      const endOfLastMonth = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
-      dateFilter = { gte: startOfLastMonth, lte: endOfLastMonth };
+      dateFilter = {
+        gte: awalBulanWit(witNow.year, witNow.month, -1),
+        lte: akhirBulanWit(witNow.year, witNow.month, -1),
+      };
     }
 
     const whereClause =
@@ -97,9 +105,8 @@ export async function getFinanceSummary(req: Request, res: Response): Promise<vo
           ? Prisma.sql`WHERE b.createdAt >= ${dateFilter.gte}`
           : Prisma.empty;
 
-    const batasBawahGrafik = new Date(now.getFullYear() - (TAHUN_YOY - 1), 0, 1);
-    const offsetMenit = Math.trunc(-now.getTimezoneOffset());
-    const offsetSql = Prisma.raw(String(offsetMenit));
+    const batasBawahGrafik = awalBulanWit(witNow.year - (TAHUN_YOY - 1), 1, 0);
+    const offsetSql = Prisma.raw(String(WIT_OFFSET_MINUTES));
 
     // Agregasi langsung di MariaDB agar RAM server konstan O(armada + 48 bulan)
     // tanpa menarik seluruh riwayat booking sepanjang masa ke heap Node.js.
@@ -149,7 +156,7 @@ export async function getFinanceSummary(req: Request, res: Response): Promise<vo
           SUM(
             CASE
               WHEN (p.status IS NULL OR p.status <> 'PAID')
-                AND r.status = 'MENUNGGU'
+                AND r.status IN ('MENUNGGU', 'DIPROSES')
               THEN 1
               ELSE 0
             END
@@ -157,7 +164,7 @@ export async function getFinanceSummary(req: Request, res: Response): Promise<vo
           SUM(
             CASE
               WHEN (p.status IS NULL OR p.status <> 'PAID')
-                AND (r.status IS NULL OR r.status NOT IN ('SELESAI', 'MENUNGGU'))
+                AND (r.status IS NULL OR r.status NOT IN ('SELESAI', 'MENUNGGU', 'DIPROSES'))
               THEN 1
               ELSE 0
             END
@@ -354,14 +361,14 @@ export async function getFinanceSummary(req: Request, res: Response): Promise<vo
     const urutanBulan: string[] = [];
 
     for (let i = BULAN_GRAFIK - 1; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      const { year: thn, month: bln } = geserBulanKalender(witNow.year, witNow.month, -i);
+      const key = `${thn}-${String(bln).padStart(2, '0')}`;
       urutanBulan.push(key);
       bulanMap.set(key, {
-        label: `${monthNames[d.getMonth()]} ${d.getFullYear()}`,
-        shortLabel: monthNames[d.getMonth()],
-        tahun: d.getFullYear(),
-        bulan: d.getMonth() + 1,
+        label: `${monthNames[bln - 1]} ${thn}`,
+        shortLabel: monthNames[bln - 1],
+        tahun: thn,
+        bulan: bln,
         revenue: 0,
         bookings: 0,
         refundFeeCount: 0,
@@ -381,7 +388,7 @@ export async function getFinanceSummary(req: Request, res: Response): Promise<vo
     const urutanTahun: number[] = [];
 
     for (let i = TAHUN_YOY - 1; i >= 0; i--) {
-      const th = now.getFullYear() - i;
+      const th = witNow.year - i;
       urutanTahun.push(th);
       tahunMap.set(th, { tahun: th, revenue: 0, bookings: 0, refundFeeCount: 0 });
     }

@@ -19,9 +19,17 @@ const port = Number(process.env.PORT ?? 4000);
 const production = process.env.NODE_ENV === 'production';
 const host = process.env.HOST ?? (production ? '127.0.0.1' : '0.0.0.0');
 
-let penjadwalTiket: { stop: () => void } | null = null;
-let lifecycleJob: { stop: () => void } | null = null;
+let penjadwalTiket: { stop: () => Promise<void> | void } | null = null;
+let lifecycleJob: { stop: () => Promise<void> | void } | null = null;
 let sedangBerhenti = false;
+
+function parseLifecycleIntervalMs(): number {
+  const raw = Number(process.env.BOOKING_DEADLINE_INTERVAL_MS);
+  if (Number.isFinite(raw) && raw >= 10_000) {
+    return Math.trunc(raw);
+  }
+  return 5 * 60 * 1000;
+}
 
 const server = app.listen(port, host, () => {
   logger.info({ host, port }, `mobiljuragan-api listening on http://${host}:${port}`);
@@ -30,9 +38,7 @@ const server = app.listen(port, host, () => {
   penjadwalTiket = mulaiPenjadwalTiket();
 
   /* Tenggat unggah dokumen: pesanan yang ditinggalkan dibatalkan otomatis. */
-  lifecycleJob = startBookingLifecycleJob(
-    Number(process.env.BOOKING_DEADLINE_INTERVAL_MS ?? 5 * 60 * 1000),
-  );
+  lifecycleJob = startBookingLifecycleJob(parseLifecycleIntervalMs());
 
   /*
    * Template dokumen bawaan disiapkan setelah server menyala, bukan sebelumnya,
@@ -58,8 +64,10 @@ function berhenti(sinyal: string, kodeKeluar = 0): void {
   sedangBerhenti = true;
 
   logger.info({ sinyal, kodeKeluar }, 'Menutup server secara teratur...');
-  penjadwalTiket?.stop();
-  lifecycleJob?.stop();
+  const jobsStopped = Promise.allSettled([
+    Promise.resolve(penjadwalTiket?.stop()),
+    Promise.resolve(lifecycleJob?.stop()),
+  ]);
   tutupSemuaAliranSse();
   server.closeIdleConnections?.();
 
@@ -67,8 +75,8 @@ function berhenti(sinyal: string, kodeKeluar = 0): void {
   paksa.unref();
 
   server.close(() => {
-    void db
-      .$disconnect()
+    void jobsStopped
+      .then(() => db.$disconnect())
       .catch(() => {})
       .finally(() => process.exit(kodeKeluar));
   });

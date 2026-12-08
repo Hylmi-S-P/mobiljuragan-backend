@@ -33,7 +33,7 @@ FROM node:22-bookworm-slim AS runner
 WORKDIR /app
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates openssl curl \
+  && apt-get install -y --no-install-recommends ca-certificates openssl curl tzdata \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
@@ -46,6 +46,7 @@ RUN mkdir -p /var/lib/mobiljuragan/media && chown -R node:node /var/lib/mobiljur
 USER node
 
 ENV NODE_ENV=production
+ENV TZ=Asia/Jayapura
 ENV HOST=127.0.0.1
 ENV PORT=4000
 ENV NODE_OPTIONS="--max-old-space-size=256"

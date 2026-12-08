@@ -132,38 +132,52 @@ export const profilModel = {
     batas: number,
     menitKunci: number,
   ): Promise<{ terkunciSampai: Date | null; sisaPercobaan: number }> {
-    const user = await db.user.update({
-      where: { id: userId },
-      data: { failedLoginAttempts: { increment: 1 } },
-      select: { failedLoginAttempts: true },
-    }).catch(() => ({ failedLoginAttempts: 0 }));
+    return db.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM users WHERE id = ${userId} FOR UPDATE
+      `;
+      if (locked.length === 0) {
+        return { terkunciSampai: null, sisaPercobaan: batas };
+      }
 
-    if (user.failedLoginAttempts >= batas) {
-      const terkunciSampai = new Date(Date.now() + menitKunci * 60_000);
-      await db.user.update({
+      const user = await tx.user.update({
         where: { id: userId },
-        data: { lockedUntil: terkunciSampai, failedLoginAttempts: 0 },
+        data: { failedLoginAttempts: { increment: 1 } },
+        select: { failedLoginAttempts: true },
       });
-      return { terkunciSampai, sisaPercobaan: 0 };
-    }
 
-    return {
-      terkunciSampai: null,
-      sisaPercobaan: Math.max(0, batas - user.failedLoginAttempts),
-    };
+      if (user.failedLoginAttempts >= batas) {
+        const terkunciSampai = new Date(Date.now() + menitKunci * 60_000);
+        await tx.user.update({
+          where: { id: userId },
+          data: { lockedUntil: terkunciSampai, failedLoginAttempts: 0 },
+        });
+        return { terkunciSampai, sisaPercobaan: 0 };
+      }
+
+      return {
+        terkunciSampai: null,
+        sisaPercobaan: Math.max(0, batas - user.failedLoginAttempts),
+      };
+    });
   },
 
   catatMasukBerhasil(userId: string) {
-    return db.user.update({
-      where: { id: userId },
-      data: {
-        lastLoginAt: new Date(),
-        failedLoginAttempts: 0,
-        lockedUntil: null,
-        // Akun lama yang belum punya jejak verifikasi nomor menjadi terverifikasi
-        // setelah berhasil masuk lewat OTP/kata sandi.
-        phoneVerifiedAt: new Date(),
-      },
+    const now = new Date();
+    return db.$transaction(async (tx) => {
+      // Pertahankan timestamp verifikasi awal bila sudah tercatat.
+      await tx.user.updateMany({
+        where: { id: userId, phoneVerifiedAt: null },
+        data: { phoneVerifiedAt: now },
+      });
+      return tx.user.update({
+        where: { id: userId },
+        data: {
+          lastLoginAt: now,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+        },
+      });
     });
   },
 

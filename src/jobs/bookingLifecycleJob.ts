@@ -1,6 +1,9 @@
 import { bookingModel } from '../model/bookingModel.js';
 import { driverModel } from '../model/driverModel.js';
+import { withDbAdvisoryLock } from '../lib/dbLock.js';
 import { logger } from '../logger.js';
+
+const LIFECYCLE_LOCK_NAME = 'mobiljuragan_booking_lifecycle';
 
 /**
  * Penjadwal siklus hidup pesanan.
@@ -21,12 +24,11 @@ import { logger } from '../logger.js';
  * membuat katalog dan laporan cepat pulih.
  */
 export function startBookingLifecycleJob(intervalMs = 5 * 60 * 1000) {
-  let isRunning = false;
+  let activeSweep: Promise<void> | null = null;
+  let stopped = false;
 
-  const runSweep = async () => {
-    if (isRunning) return;
-    isRunning = true;
-    try {
+  const executeSweep = async () => {
+    await withDbAdvisoryLock(LIFECYCLE_LOCK_NAME, async () => {
       try {
         const dibatalkan = await bookingModel.expireOverdueDocumentDeadlines();
         if (dibatalkan > 0) {
@@ -55,6 +57,18 @@ export function startBookingLifecycleJob(intervalMs = 5 * 60 * 1000) {
       }
 
       try {
+        const zombieConfirmed = await bookingModel.expireZombieConfirmedBookings();
+        if (zombieConfirmed > 0) {
+          logger.info(
+            { zombieConfirmed },
+            '[BookingLifecycleJob] Pesanan CONFIRMED tanpa tagihan dibatalkan',
+          );
+        }
+      } catch (error) {
+        logger.error({ error }, '[BookingLifecycleJob] Gagal menyapu CONFIRMED tanpa tagihan');
+      }
+
+      try {
         const diselesaikan = await bookingModel.autoCompleteFinishedRentals();
         if (diselesaikan > 0) {
           logger.info({ diselesaikan }, '[BookingLifecycleJob] Diselesaikan otomatis');
@@ -80,9 +94,16 @@ export function startBookingLifecycleJob(intervalMs = 5 * 60 * 1000) {
       } catch (error) {
         logger.error({ error }, '[BookingLifecycleJob] Gagal melepas supir SEDANG_TUGAS yatim');
       }
-    } finally {
-      isRunning = false;
-    }
+    });
+  };
+
+  const runSweep = (): Promise<void> => {
+    if (stopped || activeSweep) return activeSweep ?? Promise.resolve();
+    const promise = executeSweep().finally(() => {
+      activeSweep = null;
+    });
+    activeSweep = promise;
+    return promise;
   };
 
   // Tunda sapuan pertama 20 detik agar boot server & koneksi awal tidak langsung terbebani.
@@ -98,12 +119,16 @@ export function startBookingLifecycleJob(intervalMs = 5 * 60 * 1000) {
   timer.unref?.();
 
   return {
-    stop() {
+    async stop(): Promise<void> {
+      stopped = true;
       if (initialTimer) {
         clearTimeout(initialTimer);
         initialTimer = null;
       }
       clearInterval(timer);
+      if (activeSweep) {
+        await activeSweep;
+      }
     },
   };
 }
