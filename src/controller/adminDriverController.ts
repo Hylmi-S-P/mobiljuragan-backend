@@ -353,15 +353,22 @@ export const adminDriverController = {
         return;
       }
 
-      const updated = await driverModel.updateReadinessWithAudit({
+      const hasil = await driverModel.updateReadinessWithAudit({
         id: driver.id,
-        fromReadiness: driver.readiness,
         toReadiness: readiness,
         note: note ?? null,
         actorId: staffUser.userId,
       });
 
-      sendSuccess(res, { ...updated, activeAssignment: null, isLocked: false });
+      if (hasil.unchanged) {
+        sendSuccess(res, {
+          ...(await toDriverResponse({ ...driver, readiness: hasil.record.readiness })),
+          unchanged: true,
+        });
+        return;
+      }
+
+      sendSuccess(res, { ...hasil.record, activeAssignment: null, isLocked: false });
     } catch (error) {
       next(error);
     }

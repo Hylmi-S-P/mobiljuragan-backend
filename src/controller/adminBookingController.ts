@@ -5,6 +5,7 @@ import { bookingModel, type AdminBookingDetail } from '../model/bookingModel.js'
 import { computeBookingBlockers, resolveBookingSubStage } from '../lib/bookingStage.js';
 import { AppError, sendSuccess } from '../lib/response.js';
 import { toInternationalPhone } from '../lib/phone.js';
+import { formatTanggalWit } from '../lib/waktuWit.js';
 import { segarkanTautanPrivat } from '../lib/mediaService.js';
 import { normalkanRefund } from '../lib/refund.js';
 import { toClientDocument } from '../services/document.service.js';
@@ -38,7 +39,7 @@ import type {
  */
 type WhatsAppIntentSource = Pick<
   AdminBookingDetail,
-  'bookingCode' | 'status' | 'quotedAmount' | 'startDateTime' | 'endDateTime'
+  'bookingCode' | 'status' | 'quotedAmount' | 'finalAmount' | 'startDateTime' | 'endDateTime'
 > & {
   customer: Pick<AdminBookingDetail['customer'], 'fullName' | 'phoneNumber'>;
   vehicle: { name: string; licensePlate: string };
@@ -47,11 +48,12 @@ type WhatsAppIntentSource = Pick<
 /** Menyusun draf pesan konfirmasi beserta tautan WhatsApp yang dikirim staf ke pelanggan. */
 function buildWhatsAppIntent(booking: WhatsAppIntentSource): { message: string; url: string } {
   const phone = booking.customer.phoneNumber ? toInternationalPhone(booking.customer.phoneNumber) : '';
-  const startStr = booking.startDateTime.toISOString().slice(0, 10);
-  const endStr = booking.endDateTime.toISOString().slice(0, 10);
+  const startStr = formatTanggalWit(booking.startDateTime);
+  const endStr = formatTanggalWit(booking.endDateTime);
+  const nominalTagihan = booking.finalAmount ?? booking.quotedAmount;
   const tarifStr =
-    booking.quotedAmount !== null
-      ? `Rp ${Number(booking.quotedAmount).toLocaleString('id-ID')}`
+    nominalTagihan !== null
+      ? `Rp ${Number(nominalTagihan).toLocaleString('id-ID')}`
       : 'Menunggu konfirmasi';
 
   const message =
@@ -452,6 +454,14 @@ export const adminBookingController = {
         );
       }
 
+      if (hasil.kind === 'invalid_total') {
+        throw new AppError(
+          'INVALID_FINAL_AMOUNT',
+          'Penyesuaian pengurangan tidak boleh membuat total tagihan menjadi nol atau negatif.',
+          400,
+        );
+      }
+
       sendSuccess(
         res,
         {
@@ -483,6 +493,7 @@ export const adminBookingController = {
       const { id, lineItemId } = req.params;
 
       const hasil = await bookingModel.cancelLineItem({
+        bookingId: id,
         lineItemId,
         actorUserId: staffUser.userId,
       });
@@ -509,6 +520,14 @@ export const adminBookingController = {
           'Penyesuaian biaya hanya bisa diubah saat pesanan berada di tahap penetapan tarif.',
           409,
           { status: hasil.status },
+        );
+      }
+
+      if (hasil.kind === 'invalid_total') {
+        throw new AppError(
+          'INVALID_FINAL_AMOUNT',
+          'Pembatalan penyesuaian tambah ini akan membuat total tagihan menjadi nol atau negatif.',
+          400,
         );
       }
 

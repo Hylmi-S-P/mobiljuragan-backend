@@ -107,7 +107,7 @@ export const adminAuthController = {
       const isPasswordMatch = await verifyPassword(password, user.passwordHash);
 
       if (!isPasswordMatch) {
-        await catatGagalLogin(user.id, user.failedLoginAttempts, req);
+        await catatGagalLogin(user.id, req);
         throw new AppError('INVALID_CREDENTIALS', PESAN_GAGAL, 401);
       }
 
@@ -214,21 +214,29 @@ export const adminAuthController = {
  * Setiap kegagalan juga ditulis ke audit log, supaya serangan penebakan password
  * bisa terlihat di kemudian hari dan bukan hanya menghilang sebagai galat 401.
  */
-async function catatGagalLogin(
-  userId: string,
-  percobaanSebelumnya: number,
-  req: Request,
-): Promise<void> {
-  const percobaan = percobaanSebelumnya + 1;
-  const akanDikunci = percobaan >= BATAS_PERCOBAAN;
-  const lockedUntil = akanDikunci ? new Date(Date.now() + MENIT_KUNCI * 60_000) : null;
-
-  await db.user.update({
-    where: { id: userId },
-    data: {
-      failedLoginAttempts: percobaan,
-      ...(akanDikunci ? { lockedUntil } : {}),
-    },
+async function catatGagalLogin(userId: string, req: Request): Promise<void> {
+  const { percobaan, akanDikunci, lockedUntil } = await db.$transaction(async (tx) => {
+    await tx.$queryRaw`
+      SELECT id FROM users WHERE id = ${userId} FOR UPDATE
+    `;
+    const updated = await tx.user.update({
+      where: { id: userId },
+      data: { failedLoginAttempts: { increment: 1 } },
+      select: { failedLoginAttempts: true },
+    });
+    const harusDikunci = updated.failedLoginAttempts >= BATAS_PERCOBAAN;
+    const sampai = harusDikunci ? new Date(Date.now() + MENIT_KUNCI * 60_000) : null;
+    if (harusDikunci && sampai) {
+      await tx.user.update({
+        where: { id: userId },
+        data: { lockedUntil: sampai },
+      });
+    }
+    return {
+      percobaan: updated.failedLoginAttempts,
+      akanDikunci: harusDikunci,
+      lockedUntil: sampai,
+    };
   });
 
   await userModel.createAuditLog({

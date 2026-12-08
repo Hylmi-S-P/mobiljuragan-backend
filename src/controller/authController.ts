@@ -121,7 +121,7 @@ async function pastikanTidakDiblokir(phoneNumber: string): Promise<void> {
  * Hitungan gagal disimpan per nomor, bukan per baris OTP: meminta kode baru
  * tidak boleh mengembalikan jatah tebakan ke nol.
  */
-async function cocokkanKode(
+async function verifikasiKecocokanKode(
   phoneNumber: string,
   kode: string,
   otpHash: string,
@@ -132,7 +132,6 @@ async function cocokkanKode(
     (kodePengembanganDiizinkan() && kode === KODE_PENGEMBANGAN);
 
   if (cocok) {
-    await authModel.tandaiKodeTerpakai(idKode);
     return;
   }
 
@@ -154,6 +153,17 @@ async function cocokkanKode(
     400,
     { remainingAttempts: hasil.sisaPercobaan },
   );
+}
+
+async function konsumsiKodeAtauTolak(idKode: string): Promise<void> {
+  const terpakai = await authModel.tandaiKodeTerpakai(idKode);
+  if (!terpakai) {
+    throw new AppError(
+      'OTP_ALREADY_USED',
+      'Kode verifikasi sudah dipakai atau kedaluwarsa. Silakan minta kode baru.',
+      400,
+    );
+  }
 }
 
 export const authController = {
@@ -255,7 +265,11 @@ export const authController = {
       });
 
       if (!terkirim) {
-        await authModel.batalkanPengirimanGagal(phoneNumber, kodeBaru.id);
+        await authModel.batalkanPengirimanGagal(
+          phoneNumber,
+          kodeBaru.id,
+          izin.previousLastSentAt ?? null,
+        );
         throw new AppError(
           'OTP_DELIVERY_FAILED',
           'Gagal mengirim kode OTP ke WhatsApp. Silakan coba beberapa saat lagi.',
@@ -311,7 +325,7 @@ export const authController = {
         );
       }
 
-      await cocokkanKode(phoneNumber, otp, kodeAktif.otpHash, kodeAktif.id);
+      await verifikasiKecocokanKode(phoneNumber, otp, kodeAktif.otpHash, kodeAktif.id);
 
       const user = await authModel.findUserByPhoneNumber(phoneNumber);
       if (!user || user.role !== UserRole.CUSTOMER) {
@@ -335,6 +349,7 @@ export const authController = {
         );
       }
 
+      await konsumsiKodeAtauTolak(kodeAktif.id);
       await authModel.cabutSemuaKode(phoneNumber);
       await authModel.resetGuard(phoneNumber);
       await authModel.catatLoginBerhasil(user.id);
@@ -381,10 +396,8 @@ export const authController = {
         );
       }
 
-      await cocokkanKode(phoneNumber, otp, kodeAktif.otpHash, kodeAktif.id);
+      await verifikasiKecocokanKode(phoneNumber, otp, kodeAktif.otpHash, kodeAktif.id);
 
-      /* Kepemilikan nomor sudah terbukti. Mulai titik ini barulah data pendaftaran
-         boleh disimpan. */
       const sudahAda = await authModel.findUserByPhoneNumber(phoneNumber);
       if (sudahAda) {
         throw new AppError(
@@ -410,12 +423,26 @@ export const authController = {
         throw new AppError('INVALID_INPUT', 'Nama lengkap maksimal 60 karakter.', 400);
       }
 
-      const user = await authModel.createVerifiedCustomer({
-        phoneNumber,
-        fullName: nama,
-        passwordHash: await hashPasswordPelanggan(password),
-        phoneVerifiedAt: new Date(),
-      });
+      await konsumsiKodeAtauTolak(kodeAktif.id);
+
+      let user;
+      try {
+        user = await authModel.createVerifiedCustomer({
+          phoneNumber,
+          fullName: nama,
+          passwordHash: await hashPasswordPelanggan(password),
+          phoneVerifiedAt: new Date(),
+        });
+      } catch (err) {
+        if ((err as { code?: string })?.code === 'P2002') {
+          throw new AppError(
+            'PHONE_ALREADY_REGISTERED',
+            'Nomor ini sudah terdaftar. Silakan masuk memakai nomor tersebut.',
+            409,
+          );
+        }
+        throw err;
+      }
 
       await authModel.cabutSemuaKode(phoneNumber);
       await authModel.resetGuard(phoneNumber);

@@ -50,6 +50,7 @@ export const fleetModel = {
             endDateTime: true,
             tariffStatus: true,
             quotedAmount: true,
+            finalAmount: true,
             customer: {
               select: {
                 id: true,

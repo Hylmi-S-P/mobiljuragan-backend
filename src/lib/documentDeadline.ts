@@ -45,13 +45,17 @@ function pilihLebihAwal(a: Date, b: Date): Date {
 function hitungTenggat(acuan: Date, alami: Date, startDateTime: Date): Date {
   const keras = batasKerasTenggat(startDateTime);
   const kandidat = pilihLebihAwal(alami, keras);
-  const minimal = new Date(acuan.getTime() + MENIT_MINIMAL_UNGGAH * SATU_MENIT_MS);
+  // Pastikan batas minimal tidak pernah melompat melebihi jam mulai sewa dan
+  // transisi mendadak (<12 jam) tetap monotonik menurun menuju startDateTime.
+  const minimal = pilihLebihAwal(
+    startDateTime,
+    new Date(acuan.getTime() + MENIT_MINIMAL_UNGGAH * SATU_MENIT_MS),
+  );
 
   if (kandidat.getTime() >= minimal.getTime()) {
-    return kandidat;
+    return pilihLebihAwal(kandidat, startDateTime);
   }
-  const batasMendadak = pilihLebihAwal(alami, startDateTime);
-  return batasMendadak.getTime() >= minimal.getTime() ? batasMendadak : minimal;
+  return minimal;
 }
 
 /** Tenggat saat pesanan baru dibuat. */

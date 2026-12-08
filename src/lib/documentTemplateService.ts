@@ -152,36 +152,49 @@ export async function simpanVersiBaru(params: {
   const kode = params.kode ?? KODE_FORM_KESANGGUPAN;
   const tersimpan: DokumenSiapSimpan = await simpanDokumen(params.buffer, params.namaAsli);
 
-  return db.$transaction(async (tx) => {
-    const terakhir = await tx.documentTemplate.findFirst({
-      where: { kode },
-      orderBy: { versi: 'desc' },
-      select: { versi: true, judul: true },
-    });
+  for (let percobaan = 0; percobaan < 3; percobaan += 1) {
+    try {
+      return await db.$transaction(async (tx) => {
+        const terkunci = await tx.$queryRaw<Array<{ versi: number; judul: string }>>`
+          SELECT versi, judul FROM document_templates
+          WHERE kode = ${kode}
+          ORDER BY versi DESC
+          FOR UPDATE
+        `;
+        const terakhir = terkunci[0];
+        const versiBaru = (terakhir?.versi ?? 0) + 1;
 
-    const versiBaru = (terakhir?.versi ?? 0) + 1;
+        await tx.documentTemplate.updateMany({
+          where: { kode, isActive: true },
+          data: { isActive: false, diperbaruiOleh: params.aktor ?? null },
+        });
 
-    await tx.documentTemplate.updateMany({
-      where: { kode, isActive: true },
-      data: { isActive: false, diperbaruiOleh: params.aktor ?? null },
-    });
+        return tx.documentTemplate.create({
+          data: {
+            kode,
+            judul: params.judul?.trim() || terakhir?.judul || 'Form Kesanggupan',
+            versi: versiBaru,
+            berkasObjectKey: tersimpan.objectKey,
+            berkasNama: tersimpan.nama,
+            berkasMime: tersimpan.mime,
+            berkasByte: tersimpan.byte,
+            berkasSha256: tersimpan.sha256,
+            isActive: true,
+            catatan: params.catatan?.trim() || null,
+            dibuatOleh: params.aktor ?? null,
+          },
+        });
+      });
+    } catch (error) {
+      const prismaErr = error as { code?: string };
+      if (prismaErr?.code === 'P2002' && percobaan < 2) {
+        continue;
+      }
+      throw error;
+    }
+  }
 
-    return tx.documentTemplate.create({
-      data: {
-        kode,
-        judul: params.judul?.trim() || terakhir?.judul || 'Form Kesanggupan',
-        versi: versiBaru,
-        berkasObjectKey: tersimpan.objectKey,
-        berkasNama: tersimpan.nama,
-        berkasMime: tersimpan.mime,
-        berkasByte: tersimpan.byte,
-        berkasSha256: tersimpan.sha256,
-        isActive: true,
-        catatan: params.catatan?.trim() || null,
-        dibuatOleh: params.aktor ?? null,
-      },
-    });
-  });
+  throw new AppError('TEMPLATE_VERSION_CONFLICT', 'Gagal menyimpan versi dokumen baru.', 409);
 }
 
 /** Mengaktifkan kembali versi lama tanpa membuat versi baru. */
@@ -189,6 +202,12 @@ export async function aktifkanVersi(id: string, aktor?: string) {
   const template = await ambilSatu(id);
 
   return db.$transaction(async (tx) => {
+    await tx.$queryRaw`
+      SELECT id FROM document_templates
+      WHERE kode = ${template.kode}
+      FOR UPDATE
+    `;
+
     await tx.documentTemplate.updateMany({
       where: { kode: template.kode, isActive: true },
       data: { isActive: false, diperbaruiOleh: aktor ?? null },

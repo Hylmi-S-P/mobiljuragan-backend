@@ -139,11 +139,18 @@ export const authModel = {
     });
   },
 
-  tandaiKodeTerpakai(id: string) {
-    return db.otpVerification.update({
-      where: { id },
-      data: { consumedAt: new Date() },
+  async tandaiKodeTerpakai(id: string): Promise<boolean> {
+    const sekarang = new Date();
+    const hasil = await db.otpVerification.updateMany({
+      where: {
+        id,
+        consumedAt: null,
+        revokedAt: null,
+        expiresAt: { gte: sekarang },
+      },
+      data: { consumedAt: sekarang },
     });
+    return hasil.count === 1;
   },
 
   tambahPercobaanKode(id: string) {
@@ -176,80 +183,138 @@ export const authModel = {
   async catatPengiriman(
     phoneNumber: string,
     sekarang: Date,
-  ): Promise<{ boleh: boolean; alasan?: 'COOLDOWN' | 'KUOTA'; tungguDetik?: number }> {
-    return db.$transaction(async (tx) => {
-      const guard = await tx.phoneGuard.findUnique({ where: { phoneNumber } });
+  ): Promise<{
+    boleh: boolean;
+    alasan?: 'COOLDOWN' | 'KUOTA';
+    tungguDetik?: number;
+    previousLastSentAt?: Date | null;
+  }> {
+    for (let percobaan = 0; percobaan < 2; percobaan += 1) {
+      try {
+        return await db.$transaction(async (tx) => {
+          const lockedRows = await tx.$queryRaw<Array<{ phoneNumber: string }>>`
+            SELECT phoneNumber FROM phone_guards WHERE phoneNumber = ${phoneNumber} FOR UPDATE
+          `;
 
-      if (guard?.blockedUntil && guard.blockedUntil.getTime() > sekarang.getTime()) {
-        return {
-          boleh: false as const,
-          alasan: 'COOLDOWN' as const,
-          tungguDetik: Math.ceil((guard.blockedUntil.getTime() - sekarang.getTime()) / 1000),
-        };
-      }
+          if (lockedRows.length === 0) {
+            await tx.phoneGuard.create({
+              data: {
+                phoneNumber,
+                sendCount: 1,
+                sendWindowStartedAt: sekarang,
+                lastSentAt: sekarang,
+              },
+            });
+            return { boleh: true as const, previousLastSentAt: null };
+          }
 
-      const jendelaKedaluwarsa = new Date(
-        sekarang.getTime() - OTP_SEND_WINDOW_MINUTES * 60_000,
-      );
-      const jendelaBaru =
-        !guard?.sendWindowStartedAt || guard.sendWindowStartedAt < jendelaKedaluwarsa;
-      const hitungan = jendelaBaru ? 0 : guard?.sendCount ?? 0;
+          const guard = await tx.phoneGuard.findUnique({ where: { phoneNumber } });
 
-      if (hitungan >= OTP_SEND_QUOTA) {
-        return { boleh: false as const, alasan: 'KUOTA' as const };
-      }
+          if (guard?.blockedUntil && guard.blockedUntil.getTime() > sekarang.getTime()) {
+            return {
+              boleh: false as const,
+              alasan: 'COOLDOWN' as const,
+              tungguDetik: Math.ceil((guard.blockedUntil.getTime() - sekarang.getTime()) / 1000),
+            };
+          }
 
-      if (guard?.lastSentAt) {
-        const sejakKirim = (sekarang.getTime() - guard.lastSentAt.getTime()) / 1000;
-        if (sejakKirim < OTP_RESEND_COOLDOWN_SECONDS) {
-          return {
-            boleh: false as const,
-            alasan: 'COOLDOWN' as const,
-            tungguDetik: Math.ceil(OTP_RESEND_COOLDOWN_SECONDS - sejakKirim),
-          };
+          const jendelaKedaluwarsa = new Date(
+            sekarang.getTime() - OTP_SEND_WINDOW_MINUTES * 60_000,
+          );
+          const jendelaBaru =
+            !guard?.sendWindowStartedAt || guard.sendWindowStartedAt < jendelaKedaluwarsa;
+          const hitungan = jendelaBaru ? 0 : guard?.sendCount ?? 0;
+
+          if (hitungan >= OTP_SEND_QUOTA) {
+            return { boleh: false as const, alasan: 'KUOTA' as const };
+          }
+
+          if (guard?.lastSentAt) {
+            const sejakKirim = (sekarang.getTime() - guard.lastSentAt.getTime()) / 1000;
+            if (sejakKirim < OTP_RESEND_COOLDOWN_SECONDS) {
+              return {
+                boleh: false as const,
+                alasan: 'COOLDOWN' as const,
+                tungguDetik: Math.ceil(OTP_RESEND_COOLDOWN_SECONDS - sejakKirim),
+              };
+            }
+          }
+
+          const previousLastSentAt = guard?.lastSentAt ?? null;
+
+          await tx.phoneGuard.update({
+            where: { phoneNumber },
+            data: {
+              sendCount: jendelaBaru ? 1 : hitungan + 1,
+              sendWindowStartedAt: jendelaBaru ? sekarang : undefined,
+              lastSentAt: sekarang,
+            },
+          });
+
+          return { boleh: true as const, previousLastSentAt };
+        });
+      } catch (error) {
+        const prismaErr = error as { code?: string };
+        if (prismaErr?.code === 'P2002' && percobaan === 0) {
+          continue;
         }
+        throw error;
       }
+    }
 
-      await tx.phoneGuard.upsert({
-        where: { phoneNumber },
-        create: {
-          phoneNumber,
-          sendCount: 1,
-          sendWindowStartedAt: sekarang,
-          lastSentAt: sekarang,
-        },
-        update: {
-          sendCount: jendelaBaru ? 1 : hitungan + 1,
-          sendWindowStartedAt: jendelaBaru ? sekarang : undefined,
-          lastSentAt: sekarang,
-        },
-      });
-
-      return { boleh: true as const };
-    });
+    return { boleh: false as const, alasan: 'COOLDOWN' as const, tungguDetik: 60 };
   },
 
   /** Menambah satu kegagalan verifikasi; memblokir nomor bila batas terlampaui. */
   async catatKegagalanVerifikasi(phoneNumber: string, sekarang: Date) {
-    const guard = await db.phoneGuard.upsert({
-      where: { phoneNumber },
-      create: { phoneNumber, verifyFailures: 1 },
-      update: { verifyFailures: { increment: 1 } },
-    });
+    for (let percobaan = 0; percobaan < 2; percobaan += 1) {
+      try {
+        return await db.$transaction(async (tx) => {
+          const lockedRows = await tx.$queryRaw<Array<{ phoneNumber: string }>>`
+            SELECT phoneNumber FROM phone_guards WHERE phoneNumber = ${phoneNumber} FOR UPDATE
+          `;
 
-    if (guard.verifyFailures >= OTP_MAX_ATTEMPTS) {
-      const blokirSampai = new Date(sekarang.getTime() + OTP_BLOCK_MINUTES * 60_000);
-      await db.phoneGuard.update({
-        where: { phoneNumber },
-        data: { blockedUntil: blokirSampai, verifyFailures: 0 },
-      });
-      return { terkunciSampai: blokirSampai, sisaPercobaan: 0 };
+          if (lockedRows.length === 0) {
+            const created = await tx.phoneGuard.create({
+              data: { phoneNumber, verifyFailures: 1 },
+              select: { verifyFailures: true },
+            });
+            return {
+              terkunciSampai: null as Date | null,
+              sisaPercobaan: Math.max(0, OTP_MAX_ATTEMPTS - created.verifyFailures),
+            };
+          }
+
+          const updated = await tx.phoneGuard.update({
+            where: { phoneNumber },
+            data: { verifyFailures: { increment: 1 } },
+            select: { verifyFailures: true },
+          });
+
+          if (updated.verifyFailures >= OTP_MAX_ATTEMPTS) {
+            const blokirSampai = new Date(sekarang.getTime() + OTP_BLOCK_MINUTES * 60_000);
+            await tx.phoneGuard.update({
+              where: { phoneNumber },
+              data: { blockedUntil: blokirSampai, verifyFailures: 0 },
+            });
+            return { terkunciSampai: blokirSampai, sisaPercobaan: 0 };
+          }
+
+          return {
+            terkunciSampai: null as Date | null,
+            sisaPercobaan: Math.max(0, OTP_MAX_ATTEMPTS - updated.verifyFailures),
+          };
+        });
+      } catch (error) {
+        const prismaErr = error as { code?: string };
+        if (prismaErr?.code === 'P2002' && percobaan === 0) {
+          continue;
+        }
+        throw error;
+      }
     }
 
-    return {
-      terkunciSampai: null as Date | null,
-      sisaPercobaan: Math.max(0, OTP_MAX_ATTEMPTS - guard.verifyFailures),
-    };
+    return { terkunciSampai: null as Date | null, sisaPercobaan: OTP_MAX_ATTEMPTS };
   },
 
   /** Mengosongkan hitungan gagal setelah verifikasi berhasil. */
@@ -264,17 +329,24 @@ export const authModel = {
 
   /**
    * Membatalkan pencatatan cooldown/kuota serta menghapus OTP yang baru dibuat
-   * ketika pengiriman pesan WhatsApp gagal di gateway.
+   * ketika pengiriman pesan WhatsApp gagal di gateway, sambil memulihkan `lastSentAt`.
    */
-  async batalkanPengirimanGagal(phoneNumber: string, otpId: string): Promise<void> {
+  async batalkanPengirimanGagal(
+    phoneNumber: string,
+    otpId: string,
+    previousLastSentAt: Date | null = null,
+  ): Promise<void> {
     await db.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT phoneNumber FROM phone_guards WHERE phoneNumber = ${phoneNumber} FOR UPDATE
+      `;
       await tx.otpVerification.deleteMany({ where: { id: otpId } });
       const guard = await tx.phoneGuard.findUnique({ where: { phoneNumber } });
       if (guard) {
         await tx.phoneGuard.update({
           where: { phoneNumber },
           data: {
-            lastSentAt: null,
+            lastSentAt: previousLastSentAt,
             sendCount: Math.max(0, guard.sendCount - 1),
           },
         });

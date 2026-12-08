@@ -1,5 +1,5 @@
 import { db } from '../db.js';
-import { DocumentDeadlineState, DocumentStatus } from '../generated/prisma/client.js';
+import { DocumentDeadlineState, DocumentStatus, type Prisma } from '../generated/prisma/client.js';
 import {
   parseDocumentTargets,
   serializeDocumentTargets,
@@ -23,6 +23,7 @@ export const documentModel = {
         status: true,
         startDateTime: true,
         documentDeadlineState: true,
+        documentDeadlineAt: true,
       },
     });
 
@@ -48,8 +49,9 @@ export const documentModel = {
       ktpUrl?: string | null;
       simUrl?: string | null;
     },
+    client: Prisma.TransactionClient | typeof db = db,
   ) {
-    const existing = await db.bookingDocument.findUnique({
+    const existing = await client.bookingDocument.findUnique({
       where: { bookingId },
     });
 
@@ -57,35 +59,28 @@ export const documentModel = {
     const ktpUrl = data.ktpUrl ?? existing?.ktpUrl ?? null;
     const simUrl = data.simUrl ?? existing?.simUrl ?? null;
 
-    // Tentukan status: jika ada minimal 1 dokumen yang diunggah, status masuk PENDING_VERIFICATION
-    const hasAnyDoc = Boolean(statementLetterUrl || ktpUrl || simUrl);
-    const status: DocumentStatus = hasAnyDoc
-      ? DocumentStatus.PENDING_VERIFICATION
-      : DocumentStatus.PENDING_UPLOAD;
-
-    /* Berkas mana yang benar-benar diunggah pada permintaan ini.
-       Penting untuk dua hal: menandai berkas mana yang sudah diperbaiki, dan
-       memastikan berkas lama tidak ikut terhapus. */
     const targetDiunggah: DocumentTarget[] = [
       ...(data.ktpUrl ? (['KTP'] as const) : []),
       ...(data.simUrl ? (['SIM'] as const) : []),
       ...(data.statementLetterUrl ? (['STATEMENT'] as const) : []),
     ];
 
-    /*
-     * Sisa berkas yang masih bermasalah.
-     *
-     * Admin bisa menolak dua berkas (mis. e-KTP dan SIM). Begitu pelanggan
-     * mengunggah ulang keduanya, tidak boleh ada lagi yang ditandai merah.
-     * Tapi kalau baru satu yang diunggah, berkas lain tetap perlu diperbaiki,
-     * dan catatan admin masih berlaku untuknya.
-     */
     const targetSisa = parseDocumentTargets(existing?.rejectionTargets).filter(
       (target) => !targetDiunggah.includes(target),
     );
     const masihAdaYangBermasalah = targetSisa.length > 0;
+    const semuaBerkasLengkap = Boolean(statementLetterUrl && ktpUrl && simUrl);
 
-    return db.bookingDocument.upsert({
+    // Status hanya naik ke PENDING_VERIFICATION jika ketiga berkas lengkap dan
+    // seluruh berkas yang sempat ditolak sudah diperbaiki.
+    const status: DocumentStatus =
+      semuaBerkasLengkap && !masihAdaYangBermasalah
+        ? DocumentStatus.PENDING_VERIFICATION
+        : existing?.status === DocumentStatus.REJECTED
+          ? DocumentStatus.REJECTED
+          : DocumentStatus.PENDING_UPLOAD;
+
+    const document = await client.bookingDocument.upsert({
       where: { bookingId },
       create: {
         bookingId,
@@ -96,10 +91,6 @@ export const documentModel = {
         rejectionReason: null,
       },
       update: {
-        /* Nilai yang sudah diresolusi, bukan nilai mentah dari permintaan.
-           Dulu kolom yang tidak dikirim ikut ditulis sebagai `null`, sehingga
-           mengunggah ulang dua berkas menghapus berkas ketiga yang sebelumnya
-           sudah dinyatakan benar oleh staf. */
         statementLetterUrl,
         ktpUrl,
         simUrl,
@@ -108,6 +99,11 @@ export const documentModel = {
         rejectionTargets: serializeDocumentTargets(targetSisa),
       },
     });
+
+    return {
+      document,
+      siapDiverifikasi: semuaBerkasLengkap && !masihAdaYangBermasalah,
+    };
   },
 
   /**
@@ -145,8 +141,9 @@ export const documentModel = {
       verifiedAt?: Date | null;
       verifiedBy?: string | null;
     },
+    client: Prisma.TransactionClient | typeof db = db,
   ) {
-    return db.bookingDocument.update({
+    return client.bookingDocument.update({
       where: { bookingId },
       data: {
         status: data.status,
@@ -160,10 +157,6 @@ export const documentModel = {
 
   /**
    * Mengubah keadaan tenggat unggah dokumen pada pesanan.
-   *
-   * Dipisah dari `updateVerification` karena tenggat hidup di tabel `bookings`,
-   * bukan di `booking_documents`: baris dokumen baru ada setelah unggahan
-   * pertama, sedangkan tenggat harus sudah berjalan sejak pesanan dibuat.
    */
   async updateDocumentDeadline(
     bookingId: string,
@@ -172,8 +165,9 @@ export const documentModel = {
       deadlineAt?: Date | null;
       rejectedAt?: Date | null;
     },
+    client: Prisma.TransactionClient | typeof db = db,
   ) {
-    return db.booking.update({
+    return client.booking.update({
       where: { id: bookingId },
       data: {
         documentDeadlineState: data.state,

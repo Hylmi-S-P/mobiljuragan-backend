@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { z } from 'zod';
 import { sendSuccess, AppError } from '../lib/response.js';
 import { paymentService, type PaymentActor } from '../services/payment.service.js';
 import type { UserRole } from '../generated/prisma/client.js';
@@ -8,6 +9,10 @@ import {
   listPaymentQuerySchema,
   uploadPaymentProofSchema,
 } from '../validators/paymentSchemas.js';
+
+const adminRejectPaymentBodySchema = z.object({
+  notes: z.string().trim().max(300, 'Catatan maksimal 300 karakter.').optional(),
+});
 
 /** Identitas pemanggil setelah `requireAuth` lolos. */
 function actorOf(req: Request): PaymentActor {
@@ -158,7 +163,8 @@ export const paymentController = {
   async adminRejectPayment(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
-      const notes = (req.body?.notes as string) || 'Bukti transfer tidak valid';
+      const body = adminRejectPaymentBodySchema.parse(req.body ?? {});
+      const notes = body.notes || 'Bukti transfer tidak valid';
       const verifierUserId = req.user?.userId || 'ADMIN_USER';
       const verifierName = req.user?.fullName || 'Admin MobilJuragan';
 

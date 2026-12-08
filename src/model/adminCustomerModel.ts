@@ -56,12 +56,14 @@ export const adminCustomerModel = {
     const where: Prisma.UserWhereInput = {
       role: UserRole.CUSTOMER,
       ...(filter.cari
-        ? {
-            OR: [
-              { fullName: { contains: filter.cari } },
-              { phoneNumber: { contains: filter.cari.replace(/\D/g, '') } },
-            ],
-          }
+        ? (() => {
+            const digits = filter.cari.replace(/\D/g, '');
+            const orConds: Prisma.UserWhereInput[] = [{ fullName: { contains: filter.cari } }];
+            if (digits.length > 0) {
+              orConds.push({ phoneNumber: { contains: digits } });
+            }
+            return { OR: orConds };
+          })()
         : {}),
       ...(filter.hanyaTanpaKataSandi ? { passwordHash: null } : {}),
     };
@@ -429,6 +431,7 @@ export const adminCustomerModel = {
             where: {
               id: driverId,
               readiness: DriverReadiness.SEDANG_TUGAS,
+              isActive: true,
             },
             data: { readiness: DriverReadiness.SIAGA },
           });

@@ -491,9 +491,11 @@ export const paymentService = {
     const pemilik = await db.payment.findUnique({
       where: { id: paymentId },
       select: {
+        id: true,
+        bookingId: true,
         status: true,
         expiresAt: true,
-        booking: { select: { customerId: true, status: true } },
+        booking: { select: { id: true, customerId: true, status: true } },
       },
     });
 
@@ -503,11 +505,22 @@ export const paymentService = {
 
     pastikanBolehAkses(pemilik.booking.customerId, actor);
 
-    if (pemilik.status === PaymentStatus.PAID) {
+    const allowedUploadStatuses: PaymentStatus[] = [
+      PaymentStatus.UNPAID,
+      PaymentStatus.FAILED,
+    ];
+    if (!allowedUploadStatuses.includes(pemilik.status)) {
+      if (pemilik.status === PaymentStatus.PAID) {
+        throw new AppError(
+          'PAYMENT_ALREADY_SETTLED',
+          'Pembayaran sudah lunas dan tidak perlu mengunggah bukti lagi.',
+          400,
+        );
+      }
       throw new AppError(
-        'PAYMENT_ALREADY_SETTLED',
-        'Pembayaran sudah lunas dan tidak perlu mengunggah bukti lagi.',
-        400,
+        'PAYMENT_PROOF_CONFLICT',
+        `Bukti transfer tidak dapat diunggah karena status pembayaran saat ini ${pemilik.status}.`,
+        409,
       );
     }
 
@@ -535,6 +548,14 @@ export const paymentService = {
 
     try {
       return await db.$transaction(async (tx) => {
+        // Urutan lock konsisten: bookings -> payments
+        await tx.$queryRaw`
+          SELECT id FROM bookings WHERE id = ${pemilik.bookingId} FOR UPDATE
+        `;
+        await tx.$queryRaw`
+          SELECT id FROM payments WHERE id = ${paymentId} FOR UPDATE
+        `;
+
         const payment = await tx.payment.findUnique({
           where: { id: paymentId },
           include: { booking: true },
@@ -544,11 +565,20 @@ export const paymentService = {
           throw new AppError('PAYMENT_NOT_FOUND', `Pembayaran '${paymentId}' tidak ditemukan.`, 404);
         }
 
-        if (payment.status === PaymentStatus.PAID) {
+        pastikanBolehAkses(payment.booking.customerId, actor);
+
+        if (!allowedUploadStatuses.includes(payment.status)) {
+          if (payment.status === PaymentStatus.PAID) {
+            throw new AppError(
+              'PAYMENT_ALREADY_SETTLED',
+              'Pembayaran sudah lunas dan tidak perlu mengunggah bukti lagi.',
+              400,
+            );
+          }
           throw new AppError(
-            'PAYMENT_ALREADY_SETTLED',
-            'Pembayaran sudah lunas dan tidak perlu mengunggah bukti lagi.',
-            400,
+            'PAYMENT_PROOF_CONFLICT',
+            `Bukti transfer tidak dapat diunggah karena status pembayaran saat ini ${payment.status}.`,
+            409,
           );
         }
 
@@ -565,8 +595,6 @@ export const paymentService = {
           );
         }
 
-        pastikanBolehAkses(payment.booking.customerId, actor);
-
         /* Pesanan yang sudah ditutup tidak boleh menerima bukti baru: uangnya
            sudah masuk antrean pengembalian, bukan tagihan yang masih berjalan. */
         if (isFinalBookingStatus(payment.booking.status)) {
@@ -577,8 +605,11 @@ export const paymentService = {
           );
         }
 
-        const updated = await tx.payment.update({
-          where: { id: paymentId },
+        const condUpdated = await tx.payment.updateMany({
+          where: {
+            id: paymentId,
+            status: { in: allowedUploadStatuses },
+          },
           data: {
             proofImageUrl: tautanBukti ?? payment.proofImageUrl,
             senderAccount: params.senderAccount || payment.senderAccount,
@@ -588,6 +619,18 @@ export const paymentService = {
             verifiedBy: null,
             notes: null,
           },
+        });
+
+        if (condUpdated.count !== 1) {
+          throw new AppError(
+            'PAYMENT_PROOF_CONFLICT',
+            'Status pembayaran berubah secara bersamaan. Muat ulang dan coba lagi.',
+            409,
+          );
+        }
+
+        const updated = await tx.payment.findUniqueOrThrow({
+          where: { id: paymentId },
           include: {
             booking: {
               include: {
@@ -717,6 +760,40 @@ export const paymentService = {
    */
   async adminVerifyPayment(paymentId: string, params: AdminVerifyParams) {
     return db.$transaction(async (tx) => {
+      const paymentRef = await tx.payment.findUnique({
+        where: { id: paymentId },
+        select: {
+          id: true,
+          bookingId: true,
+          booking: { select: { vehicleId: true, driverId: true } },
+        },
+      });
+      if (!paymentRef) {
+        throw new AppError(
+          'PAYMENT_NOT_FOUND',
+          `Pembayaran dengan ID '${paymentId}' tidak ditemukan.`,
+          404,
+        );
+      }
+
+      // Urutan lock konsisten: bookings -> payments -> vehicles -> drivers
+      await tx.$queryRaw`
+        SELECT id FROM bookings WHERE id = ${paymentRef.bookingId} FOR UPDATE
+      `;
+      await tx.$queryRaw`
+        SELECT id FROM payments WHERE id = ${paymentId} FOR UPDATE
+      `;
+      if (params.cancelBooking) {
+        await tx.$queryRaw`
+          SELECT id FROM vehicles WHERE id = ${paymentRef.booking.vehicleId} FOR UPDATE
+        `;
+        if (paymentRef.booking.driverId) {
+          await tx.$queryRaw`
+            SELECT id FROM drivers WHERE id = ${paymentRef.booking.driverId} FOR UPDATE
+          `;
+        }
+      }
+
       const payment = await tx.payment.findUnique({
         where: { id: paymentId },
         include: { booking: true },
@@ -730,10 +807,6 @@ export const paymentService = {
         );
       }
 
-      // Penjagaan status: verifikasi bersifat final dan tidak dapat dibatalkan.
-      // Tanpa pemeriksaan ini, pembayaran yang sudah lunas masih bisa disetujui
-      // ulang (menimpa jejak verifikator pertama) atau bahkan ditolak sehingga
-      // dana yang sudah masuk tercatat gagal.
       if (payment.status === PaymentStatus.PAID) {
         throw new AppError(
           'PAYMENT_ALREADY_SETTLED',
@@ -742,11 +815,6 @@ export const paymentService = {
         );
       }
 
-      /*
-       * Pesanan yang sudah ditutup tidak boleh menerima uang. Diperiksa sebelum
-       * status pembayaran supaya pesannya jujur: alasan sebenarnya adalah
-       * pesanannya sudah batal, bukan status tagihannya yang aneh.
-       */
       if (isFinalBookingStatus(payment.booking.status)) {
         throw new AppError(
           'BOOKING_NOT_PAYABLE',
@@ -755,11 +823,6 @@ export const paymentService = {
         );
       }
 
-      // Hanya tagihan yang masih berjalan yang boleh diverifikasi. FAILED dan
-      // REFUNDED sengaja ditolak: menandainya lunas akan menutupi riwayat
-      // penolakan atau pengembalian dana yang sudah tercatat.
-      // UNPAID tetap diizinkan karena pembayaran tunai (CASH) tidak pernah
-      // melewati tahap unggah bukti, sehingga admin menandainya langsung.
       const verifiableStatuses: PaymentStatus[] = [
         PaymentStatus.UNPAID,
         PaymentStatus.PENDING_VERIFICATION,
@@ -772,28 +835,31 @@ export const paymentService = {
         );
       }
 
-      /*
-       * Pesanan yang sudah ditutup tidak boleh menerima uang. Tanpa pemeriksaan
-       * ini, tagihan milik pesanan CANCELLED masih bisa ditandai lunas.
-       */
-      if (isFinalBookingStatus(payment.booking.status)) {
-        throw new AppError(
-          'BOOKING_NOT_PAYABLE',
-          `Pesanan ${payment.booking.bookingCode} sudah berstatus ${payment.booking.status} dan tidak bisa menerima pembayaran.`,
-          409,
-        );
-      }
-
       if (params.action === 'APPROVE') {
         const now = params.acknowledgedAt ?? new Date();
+        if (
+          payment.status === PaymentStatus.UNPAID &&
+          payment.expiresAt &&
+          payment.expiresAt.getTime() < now.getTime()
+        ) {
+          throw new AppError(
+            'PAYMENT_EXPIRED',
+            'Tagihan pembayaran sudah melewati batas waktu dan tidak dapat disetujui langsung.',
+            409,
+          );
+        }
+
         const acknowledgedBy =
           params.acknowledgedBy ??
           (params.verifierName
             ? `${params.verifierName} (${params.verifierUserId})`
             : params.verifierUserId);
 
-        const updated = await tx.payment.update({
-          where: { id: paymentId },
+        const condApproved = await tx.payment.updateMany({
+          where: {
+            id: paymentId,
+            status: { in: verifiableStatuses },
+          },
           data: {
             status: PaymentStatus.PAID,
             verifiedAt: now,
@@ -804,6 +870,17 @@ export const paymentService = {
               ? `${payment.notes ? payment.notes + ' | ' : ''}${params.notes}`
               : payment.notes,
           },
+        });
+        if (condApproved.count !== 1) {
+          throw new AppError(
+            'PAYMENT_NOT_VERIFIABLE',
+            'Status pembayaran berubah secara bersamaan. Muat ulang halaman lalu coba lagi.',
+            409,
+          );
+        }
+
+        const updated = await tx.payment.findUniqueOrThrow({
+          where: { id: paymentId },
           include: {
             booking: {
               include: {
@@ -839,12 +916,15 @@ export const paymentService = {
           },
         });
 
-        return { kind: 'APPROVE' as const, updated };
+        return { kind: 'APPROVE' as const, updated, bookingCancelled: false };
       } else {
         // REJECT
         const now = new Date();
-        const updated = await tx.payment.update({
-          where: { id: paymentId },
+        const condRejected = await tx.payment.updateMany({
+          where: {
+            id: paymentId,
+            status: { in: verifiableStatuses },
+          },
           data: {
             status: PaymentStatus.FAILED,
             verifiedAt: now,
@@ -856,6 +936,17 @@ export const paymentService = {
               ? `${payment.notes ? payment.notes + ' | ' : ''}DITOLAK: ${params.notes}`
               : `${payment.notes ? payment.notes + ' | ' : ''}Bukti transfer ditolak admin.`,
           },
+        });
+        if (condRejected.count !== 1) {
+          throw new AppError(
+            'PAYMENT_NOT_VERIFIABLE',
+            'Status pembayaran berubah secara bersamaan. Muat ulang halaman lalu coba lagi.',
+            409,
+          );
+        }
+
+        const updated = await tx.payment.findUniqueOrThrow({
+          where: { id: paymentId },
           include: {
             booking: {
               include: {
@@ -871,14 +962,15 @@ export const paymentService = {
         /* Dua bentuk penolakan yang sengaja dipisah:
            - `cancelBooking` kosong/false: hanya bukti bayarnya yang ditolak.
              Pesanan tetap CONFIRMED supaya pelanggan bisa mengunggah ulang.
-             Tidak ada riwayat status yang ditulis karena status pesanan memang
-             tidak berubah; mencatat fromStatus == toStatus akan membuat garis
-             waktu pelanggan menampilkan transisi palsu.
            - `cancelBooking` true: pesanan dibatalkan sekaligus, dipakai saat ada
              indikasi penipuan sehingga tidak boleh menunggu unggahan ulang. */
+        let bookingCancelled = false;
         if (params.cancelBooking && !isFinalBookingStatus(payment.booking.status)) {
-          await tx.booking.update({
-            where: { id: payment.bookingId },
+          const bUpdated = await tx.booking.updateMany({
+            where: {
+              id: payment.bookingId,
+              status: payment.booking.status,
+            },
             data: {
               status: BookingStatus.CANCELLED,
               documentDeadlineState: DocumentDeadlineState.NONE,
@@ -887,89 +979,89 @@ export const paymentService = {
             },
           });
 
-          await tx.bookingStatusHistory.create({
-            data: {
-              bookingId: payment.bookingId,
-              fromStatus: payment.booking.status,
-              toStatus: BookingStatus.CANCELLED,
-              actor: BookingStatusActor.ADMIN,
-              actorUserId: params.verifierUserId,
-              note: `Pesanan dibatalkan oleh ${params.verifierName || 'Admin'} setelah bukti transfer ditolak: ${params.notes || 'Bukti transfer tidak valid'}.`,
-            },
-          });
-
-          /*
-           * Uang yang buktinya sudah diunggah tetap harus tercatat sebagai
-           * pengembalian, walaupun bukti itulah yang ditolak. Tanpa catatan ini,
-           * dana pelanggan hilang dari antrean kantor dan tidak pernah ditransfer
-           * balik. Nominalnya ditandai belum terverifikasi supaya kantor
-           * mencocokkan mutasi bank lebih dulu.
-           */
-          const jenis = jenisRefund(payment.status);
-          if (jenis) {
-            const totalDibayar = Number(payment.totalAmount);
-            const terverifikasi = jenis === 'TERVERIFIKASI';
-            const hitungan = terverifikasi
-              ? hitungNominalRefund(totalDibayar, 'ADMIN')
-              : { totalDibayar, potongan: 0, nominal: totalDibayar };
-
-            await tx.bookingRefund.upsert({
-              where: { bookingId: payment.bookingId },
-              create: {
+          if (bUpdated.count === 1) {
+            bookingCancelled = true;
+            await tx.bookingStatusHistory.create({
+              data: {
                 bookingId: payment.bookingId,
-                paymentId: payment.id,
-                totalDibayar: new Prisma.Decimal(hitungan.totalDibayar),
-                potongan: new Prisma.Decimal(hitungan.potongan),
-                nominal: new Prisma.Decimal(hitungan.nominal),
-                dibatalkanOleh: 'ADMIN',
-                alasan: `Pesanan dibatalkan setelah bukti transfer ditolak: ${params.notes || 'Bukti transfer tidak valid'}.`,
-                danaTerverifikasi: terverifikasi,
-                status: RefundStatus.MENUNGGU,
-                dicatatOleh: params.verifierUserId,
-              },
-              update: {
-                totalDibayar: new Prisma.Decimal(hitungan.totalDibayar),
-                potongan: new Prisma.Decimal(hitungan.potongan),
-                nominal: new Prisma.Decimal(hitungan.nominal),
-                dibatalkanOleh: 'ADMIN',
-                danaTerverifikasi: terverifikasi,
-              },
-            });
-          }
-
-          if (payment.booking.driverId) {
-            const supirMasihDipakai = await tx.booking.count({
-              where: {
-                driverId: payment.booking.driverId,
-                id: { not: payment.bookingId },
-                status: { in: BOOKING_BLOCKING_STATUSES },
+                fromStatus: payment.booking.status,
+                toStatus: BookingStatus.CANCELLED,
+                actor: BookingStatusActor.ADMIN,
+                actorUserId: params.verifierUserId,
+                note: `Pesanan dibatalkan oleh ${params.verifierName || 'Admin'} setelah bukti transfer ditolak: ${params.notes || 'Bukti transfer tidak valid'}.`,
               },
             });
 
-            if (supirMasihDipakai === 0) {
-              await tx.driver.update({
-                where: { id: payment.booking.driverId },
-                data: { readiness: DriverReadiness.SIAGA },
+            const jenis = jenisRefund(payment.status);
+            if (jenis) {
+              const totalDibayar = Number(payment.totalAmount);
+              const terverifikasi = jenis === 'TERVERIFIKASI';
+              const hitungan = terverifikasi
+                ? hitungNominalRefund(totalDibayar, 'ADMIN')
+                : { totalDibayar, potongan: 0, nominal: totalDibayar };
+
+              await tx.bookingRefund.upsert({
+                where: { bookingId: payment.bookingId },
+                create: {
+                  bookingId: payment.bookingId,
+                  paymentId: payment.id,
+                  totalDibayar: new Prisma.Decimal(hitungan.totalDibayar),
+                  potongan: new Prisma.Decimal(hitungan.potongan),
+                  nominal: new Prisma.Decimal(hitungan.nominal),
+                  dibatalkanOleh: 'ADMIN',
+                  alasan: `Pesanan dibatalkan setelah bukti transfer ditolak: ${params.notes || 'Bukti transfer tidak valid'}.`,
+                  danaTerverifikasi: terverifikasi,
+                  status: RefundStatus.MENUNGGU,
+                  dicatatOleh: params.verifierUserId,
+                },
+                update: {
+                  totalDibayar: new Prisma.Decimal(hitungan.totalDibayar),
+                  potongan: new Prisma.Decimal(hitungan.potongan),
+                  nominal: new Prisma.Decimal(hitungan.nominal),
+                  dibatalkanOleh: 'ADMIN',
+                  danaTerverifikasi: terverifikasi,
+                },
               });
             }
-          }
 
-          const armadaMasihDipakai = await tx.booking.count({
-            where: {
-              vehicleId: payment.booking.vehicleId,
-              id: { not: payment.bookingId },
-              status: { in: [BookingStatus.CONFIRMED, BookingStatus.IN_PROGRESS] },
-            },
-          });
+            if (payment.booking.driverId) {
+              const supirMasihDipakai = await tx.booking.count({
+                where: {
+                  driverId: payment.booking.driverId,
+                  id: { not: payment.bookingId },
+                  status: { in: BOOKING_BLOCKING_STATUSES },
+                },
+              });
 
-          if (armadaMasihDipakai === 0) {
-            await tx.vehicle.updateMany({
+              if (supirMasihDipakai === 0) {
+                await tx.driver.updateMany({
+                  where: {
+                    id: payment.booking.driverId,
+                    readiness: DriverReadiness.SEDANG_TUGAS,
+                    isActive: true,
+                  },
+                  data: { readiness: DriverReadiness.SIAGA },
+                });
+              }
+            }
+
+            const armadaMasihDipakai = await tx.booking.count({
               where: {
-                id: payment.booking.vehicleId,
-                operationalStatus: OperationalStatus.BOOKED,
+                vehicleId: payment.booking.vehicleId,
+                id: { not: payment.bookingId },
+                status: { in: [BookingStatus.CONFIRMED, BookingStatus.IN_PROGRESS] },
               },
-              data: { operationalStatus: OperationalStatus.AVAILABLE },
             });
+
+            if (armadaMasihDipakai === 0) {
+              await tx.vehicle.updateMany({
+                where: {
+                  id: payment.booking.vehicleId,
+                  operationalStatus: OperationalStatus.BOOKED,
+                },
+                data: { operationalStatus: OperationalStatus.AVAILABLE },
+              });
+            }
           }
         }
 
@@ -990,12 +1082,12 @@ export const paymentService = {
           },
         });
 
-        return { kind: 'REJECT' as const, updated };
+        return { kind: 'REJECT' as const, updated, bookingCancelled };
       }
     }).then(async (hasil) => {
       if (hasil.kind === 'APPROVE') {
         await ticketModel.ensureOpenTicketForBooking(hasil.updated.booking);
-      } else if (params.cancelBooking) {
+      } else if (hasil.bookingCancelled) {
         await ticketModel.closeTicketsForBooking(
           hasil.updated.bookingId,
           'Tiket bantuan pesanan ditutup otomatis karena pesanan telah dibatalkan.',

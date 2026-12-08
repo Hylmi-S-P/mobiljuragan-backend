@@ -285,7 +285,9 @@ export async function handleCustomerAiChat(req: Request, res: Response): Promise
       });
 
       if (ticketId) {
-        await ticketModel.createAiMessage(ticketId, result.reply);
+        await ticketModel.createAiMessage(ticketId, result.reply, {
+          allowHandedOver: result.ticketHandedOver,
+        });
       }
 
       if (!res.writableEnded) {

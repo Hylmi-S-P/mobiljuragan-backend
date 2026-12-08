@@ -1,5 +1,13 @@
+import { db } from '../db.js';
 import { documentModel } from '../model/documentModel.js';
-import { DocumentDeadlineState, DocumentStatus, UserRole } from '../generated/prisma/client.js';
+import {
+  BookingStatus,
+  DocumentDeadlineState,
+  DocumentStatus,
+  PaymentStatus,
+  RentalType,
+  UserRole,
+} from '../generated/prisma/client.js';
 import { assertBookingDocumentsMutable } from '../lib/bookingStage.js';
 import { tenggatSetelahDitolak } from '../lib/documentDeadline.js';
 import { AppError } from '../lib/response.js';
@@ -185,8 +193,33 @@ export const documentService = {
     if (!record) {
       throw new AppError('BOOKING_NOT_FOUND', 'Pemesanan tidak ditemukan.', 404);
     }
+    if (record.booking.rentalType !== RentalType.WITHOUT_DRIVER) {
+      throw new AppError(
+        'BOOKING_NOT_SELF_DRIVE',
+        'Pesanan dengan supir tidak memerlukan unggahan dokumen persyaratan.',
+        400,
+      );
+    }
     pastikanBolehAkses(record.booking.customerId, actor);
     assertBookingDocumentsMutable(record.booking.status);
+    if (record.document?.status === DocumentStatus.VERIFIED) {
+      throw new AppError(
+        'DOCUMENT_ALREADY_VERIFIED',
+        'Dokumen sudah terverifikasi dan tidak dapat diubah lagi.',
+        409,
+      );
+    }
+    if (
+      record.booking.documentDeadlineState === DocumentDeadlineState.RUNNING &&
+      record.booking.documentDeadlineAt &&
+      record.booking.documentDeadlineAt.getTime() < Date.now()
+    ) {
+      throw new AppError(
+        'DOCUMENT_DEADLINE_EXPIRED',
+        'Batas waktu unggah dokumen telah berakhir.',
+        409,
+      );
+    }
     return { id: record.booking.id, bookingCode: record.booking.bookingCode };
   },
 
@@ -252,12 +285,37 @@ export const documentService = {
     if (!record) {
       throw new AppError('BOOKING_NOT_FOUND', 'Pemesanan tidak ditemukan.', 404);
     }
+    if (record.booking.rentalType !== RentalType.WITHOUT_DRIVER) {
+      throw new AppError(
+        'BOOKING_NOT_SELF_DRIVE',
+        'Pesanan dengan supir tidak memerlukan unggahan dokumen persyaratan.',
+        400,
+      );
+    }
 
     /* Pesanan yang sudah berjalan/selesai tidak boleh menerima dokumen baru;
        sebelumnya aksi ini masih lolos di pesanan COMPLETED. */
     assertBookingDocumentsMutable(record.booking.status);
-
     pastikanBolehAkses(record.booking.customerId, actor);
+
+    if (record.document?.status === DocumentStatus.VERIFIED) {
+      throw new AppError(
+        'DOCUMENT_ALREADY_VERIFIED',
+        'Dokumen sudah terverifikasi dan tidak dapat diubah lagi.',
+        409,
+      );
+    }
+    if (
+      record.booking.documentDeadlineState === DocumentDeadlineState.RUNNING &&
+      record.booking.documentDeadlineAt &&
+      record.booking.documentDeadlineAt.getTime() < Date.now()
+    ) {
+      throw new AppError(
+        'DOCUMENT_DEADLINE_EXPIRED',
+        'Batas waktu unggah dokumen telah berakhir.',
+        409,
+      );
+    }
 
     /*
      * Ketiga berkas diselesaikan satu per satu sebelum menyentuh database,
@@ -292,22 +350,72 @@ export const documentService = {
       );
       if (simRes.createdMediaId) createdMediaIds.push(simRes.createdMediaId);
 
-      const updated = await documentModel.upsertDocument(record.booking.id, {
-        statementLetterUrl: statementRes.url,
-        ktpUrl: ktpRes.url,
-        simUrl: simRes.url,
-      });
+      const updated = await db.$transaction(async (tx) => {
+        await tx.$queryRaw`
+          SELECT id FROM bookings WHERE id = ${record.booking.id} FOR UPDATE
+        `;
+        await tx.$queryRaw`
+          SELECT id FROM booking_documents WHERE bookingId = ${record.booking.id} FOR UPDATE
+        `;
 
-      /*
-       * Jam tenggat berhenti begitu berkas masuk. Pelanggan sudah melakukan
-       * bagiannya; yang tersisa adalah admin membuka berkas. Tanpa jeda ini,
-       * pesanan bisa dibatalkan otomatis saat berkasnya justru sedang diantre.
-       */
-      if (record.booking.documentDeadlineState === DocumentDeadlineState.RUNNING) {
-        await documentModel.updateDocumentDeadline(record.booking.id, {
-          state: DocumentDeadlineState.PAUSED,
+        const terkini = await tx.booking.findUnique({
+          where: { id: record.booking.id },
+          select: {
+            id: true,
+            status: true,
+            rentalType: true,
+            documentDeadlineState: true,
+            documentDeadlineAt: true,
+            document: { select: { status: true } },
+          },
         });
-      }
+        if (!terkini) {
+          throw new AppError('BOOKING_NOT_FOUND', 'Pemesanan tidak ditemukan.', 404);
+        }
+        assertBookingDocumentsMutable(terkini.status);
+        if (terkini.document?.status === DocumentStatus.VERIFIED) {
+          throw new AppError(
+            'DOCUMENT_ALREADY_VERIFIED',
+            'Dokumen sudah terverifikasi dan tidak dapat diubah lagi.',
+            409,
+          );
+        }
+        if (
+          terkini.documentDeadlineState === DocumentDeadlineState.RUNNING &&
+          terkini.documentDeadlineAt &&
+          terkini.documentDeadlineAt.getTime() < Date.now()
+        ) {
+          throw new AppError(
+            'DOCUMENT_DEADLINE_EXPIRED',
+            'Batas waktu unggah dokumen telah berakhir.',
+            409,
+          );
+        }
+
+        const resUpsert = await documentModel.upsertDocument(
+          terkini.id,
+          {
+            statementLetterUrl: statementRes.url,
+            ktpUrl: ktpRes.url,
+            simUrl: simRes.url,
+          },
+          tx,
+        );
+
+        // Jeda tenggat hanya ketika ketiga berkas lengkap dan target penolakan terselesaikan.
+        if (
+          resUpsert.siapDiverifikasi &&
+          terkini.documentDeadlineState === DocumentDeadlineState.RUNNING
+        ) {
+          await documentModel.updateDocumentDeadline(
+            terkini.id,
+            { state: DocumentDeadlineState.PAUSED },
+            tx,
+          );
+        }
+
+        return resUpsert.document;
+      });
 
       return {
         bookingId: record.booking.id,
@@ -347,27 +455,6 @@ export const documentService = {
       verifierName?: string;
     },
   ) {
-    const record = await documentModel.findByBookingIdOrCode(bookingIdOrCode);
-    if (!record) {
-      throw new AppError('BOOKING_NOT_FOUND', 'Pemesanan tidak ditemukan.', 404);
-    }
-
-    assertBookingDocumentsMutable(record.booking.status);
-
-    if (input.action === 'APPROVE') {
-      const doc = record.document;
-      const isComplete = Boolean(doc?.statementLetterUrl && doc?.ktpUrl && doc?.simUrl);
-      if (!isComplete) {
-        throw new AppError(
-          'INCOMPLETE_DOCUMENTS',
-          'Semua berkas (e-KTP, SIM A, dan Surat Pernyataan) harus sudah diunggah oleh pelanggan sebelum dapat disetujui.',
-          400,
-        );
-      }
-    }
-
-    const status = input.action === 'APPROVE' ? DocumentStatus.VERIFIED : DocumentStatus.REJECTED;
-
     let targets: DocumentTarget[] = [];
     if (input.action === 'REJECT') {
       try {
@@ -380,8 +467,6 @@ export const documentService = {
         );
       }
 
-      /* Penolakan tanpa target membuat pelanggan menebak dokumen mana yang harus
-         difoto ulang, dan dulu berakhir dengan semua baris ditandai merah. */
       if (targets.length === 0) {
         throw new AppError(
           'REJECTION_TARGET_REQUIRED',
@@ -391,47 +476,127 @@ export const documentService = {
       }
     }
 
-    const updated = await documentModel.updateVerification(record.booking.id, {
-      status,
-      rejectionReason:
-        input.action === 'REJECT'
-          ? input.rejectionReason ?? 'Dokumen belum memenuhi syarat.'
-          : null,
-      rejectionTargets: serializeDocumentTargets(targets),
-      verifiedAt: new Date(),
-      verifiedBy: input.verifierName ?? 'Admin MobilJuragan',
+    return db.$transaction(async (tx) => {
+      const bookingRef = await tx.booking.findFirst({
+        where: { OR: [{ id: bookingIdOrCode }, { bookingCode: bookingIdOrCode }] },
+        select: { id: true },
+      });
+      if (!bookingRef) {
+        throw new AppError('BOOKING_NOT_FOUND', 'Pemesanan tidak ditemukan.', 404);
+      }
+
+      await tx.$queryRaw`
+        SELECT id FROM bookings WHERE id = ${bookingRef.id} FOR UPDATE
+      `;
+      await tx.$queryRaw`
+        SELECT id FROM booking_documents WHERE bookingId = ${bookingRef.id} FOR UPDATE
+      `;
+
+      const booking = await tx.booking.findUnique({
+        where: { id: bookingRef.id },
+        select: {
+          id: true,
+          bookingCode: true,
+          status: true,
+          rentalType: true,
+          startDateTime: true,
+          payment: { select: { status: true } },
+          document: true,
+        },
+      });
+      if (!booking) {
+        throw new AppError('BOOKING_NOT_FOUND', 'Pemesanan tidak ditemukan.', 404);
+      }
+
+      if (booking.rentalType !== RentalType.WITHOUT_DRIVER) {
+        throw new AppError(
+          'BOOKING_NOT_SELF_DRIVE',
+          'Pesanan dengan supir tidak memiliki dokumen persyaratan untuk diverifikasi.',
+          400,
+        );
+      }
+
+      assertBookingDocumentsMutable(booking.status);
+
+      const doc = booking.document;
+      if (!doc) {
+        throw new AppError(
+          'INCOMPLETE_DOCUMENTS',
+          'Pelanggan belum mengunggah berkas dokumen apa pun untuk pesanan ini.',
+          400,
+        );
+      }
+
+      if (input.action === 'APPROVE') {
+        const isComplete = Boolean(doc.statementLetterUrl && doc.ktpUrl && doc.simUrl);
+        if (!isComplete) {
+          throw new AppError(
+            'INCOMPLETE_DOCUMENTS',
+            'Semua berkas (e-KTP, SIM A, dan Surat Pernyataan) harus sudah diunggah oleh pelanggan sebelum dapat disetujui.',
+            400,
+          );
+        }
+      }
+
+      const status = input.action === 'APPROVE' ? DocumentStatus.VERIFIED : DocumentStatus.REJECTED;
+      const updated = await documentModel.updateVerification(
+        booking.id,
+        {
+          status,
+          rejectionReason:
+            input.action === 'REJECT'
+              ? input.rejectionReason ?? 'Dokumen belum memenuhi syarat.'
+              : null,
+          rejectionTargets: serializeDocumentTargets(targets),
+          verifiedAt: new Date(),
+          verifiedBy: input.verifierName ?? 'Admin MobilJuragan',
+        },
+        tx,
+      );
+
+      if (input.action === 'APPROVE') {
+        await documentModel.updateDocumentDeadline(
+          booking.id,
+          {
+            state: DocumentDeadlineState.NONE,
+            deadlineAt: null,
+          },
+          tx,
+        );
+      } else {
+        const sekarang = new Date();
+        // Jangan aktifkan lagi deadline pembatalan bila pesanan sudah CONFIRMED/PAID.
+        const sudahTerkonfirmasiAtauLunas =
+          booking.status === BookingStatus.CONFIRMED ||
+          booking.payment?.status === PaymentStatus.PAID;
+
+        await documentModel.updateDocumentDeadline(
+          booking.id,
+          sudahTerkonfirmasiAtauLunas
+            ? {
+                state: DocumentDeadlineState.NONE,
+                deadlineAt: null,
+                rejectedAt: sekarang,
+              }
+            : {
+                state: DocumentDeadlineState.RUNNING,
+                deadlineAt: tenggatSetelahDitolak(sekarang, booking.startDateTime),
+                rejectedAt: sekarang,
+              },
+          tx,
+        );
+      }
+
+      return {
+        bookingId: booking.id,
+        bookingCode: booking.bookingCode,
+        document: toClientDocument({
+          ...updated,
+          statementLetterUrl: segarkanTautanPrivat(updated.statementLetterUrl, 'STATEMENT_LETTER'),
+          ktpUrl: segarkanTautanPrivat(updated.ktpUrl, 'KTP'),
+          simUrl: segarkanTautanPrivat(updated.simUrl, 'SIM'),
+        }),
+      };
     });
-
-    /*
-     * Tenggat ikut bergerak bersama keputusan admin.
-     *
-     * Disetujui: tidak ada lagi yang perlu dikejar, tenggat dimatikan.
-     * Ditolak: pelanggan butuh waktu memperbaiki berkas, jadi jamnya dinyalakan
-     * kembali dengan jendela baru 12 jam (tetap dibatasi 12 jam sebelum sewa mulai).
-     */
-    if (input.action === 'APPROVE') {
-      await documentModel.updateDocumentDeadline(record.booking.id, {
-        state: DocumentDeadlineState.NONE,
-        deadlineAt: null,
-      });
-    } else {
-      const sekarang = new Date();
-      await documentModel.updateDocumentDeadline(record.booking.id, {
-        state: DocumentDeadlineState.RUNNING,
-        deadlineAt: tenggatSetelahDitolak(sekarang, record.booking.startDateTime),
-        rejectedAt: sekarang,
-      });
-    }
-
-    return {
-      bookingId: record.booking.id,
-      bookingCode: record.booking.bookingCode,
-      document: toClientDocument({
-        ...updated,
-        statementLetterUrl: segarkanTautanPrivat(updated.statementLetterUrl, 'STATEMENT_LETTER'),
-        ktpUrl: segarkanTautanPrivat(updated.ktpUrl, 'KTP'),
-        simUrl: segarkanTautanPrivat(updated.simUrl, 'SIM'),
-      }),
-    };
   },
 };
