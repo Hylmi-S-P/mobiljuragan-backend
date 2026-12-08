@@ -8,14 +8,18 @@ import { DocumentDeadlineState } from '../generated/prisma/client.js';
  * - Jam berhenti selama berkas menunggu diperiksa admin. Pelanggan tidak boleh
  *   dihukum karena admin belum sempat membuka berkasnya.
  * - Setiap penolakan memberi jendela baru 12 jam untuk memperbaiki berkas.
- * - Apa pun yang terjadi, tenggat tidak pernah melewati 12 jam sebelum sewa mulai,
+ * - Apa pun yang terjadi, tenggat diupayakan tidak melewati 12 jam sebelum sewa mulai,
  *   supaya admin masih punya waktu memeriksa sebelum armada diserahkan.
+ * - Khusus pesanan mendadak (< 12 jam sebelum sewa mulai), tetap diberi jendela
+ *   darurat minimal 30 menit agar pelanggan masih sempat mengunggah berkas dan
+ *   tidak langsung kedaluwarsa saat pesanan baru dibuat.
  *
  * Semua perhitungan memakai jam kalender, bukan jam kerja: pesanan yang masuk
  * pukul 23.00 tetap punya 2 jam, bukan menunggu kantor buka.
  */
 
-const SATU_JAM_MS = 60 * 60 * 1000;
+const SATU_MENIT_MS = 60 * 1000;
+const SATU_JAM_MS = 60 * SATU_MENIT_MS;
 
 /** Jendela unggah pertama sejak pesanan dibuat. */
 export const JAM_UPLOAD_PERTAMA = 2;
@@ -26,6 +30,9 @@ export const JAM_SETELAH_DITOLAK = 12;
 /** Jarak paling akhir sebuah tenggat boleh jatuh sebelum sewa dimulai. */
 export const JAM_SEBELUM_MULAI_SEWA = 12;
 
+/** Jendela minimal untuk pesanan mendadak (< 12 jam sebelum sewa mulai). */
+export const MENIT_MINIMAL_UNGGAH = 30;
+
 /** Batas paling akhir yang tidak boleh dilewati tenggat mana pun. */
 export function batasKerasTenggat(startDateTime: Date): Date {
   return new Date(startDateTime.getTime() - JAM_SEBELUM_MULAI_SEWA * SATU_JAM_MS);
@@ -35,16 +42,28 @@ function pilihLebihAwal(a: Date, b: Date): Date {
   return a.getTime() <= b.getTime() ? a : b;
 }
 
+function hitungTenggat(acuan: Date, alami: Date, startDateTime: Date): Date {
+  const keras = batasKerasTenggat(startDateTime);
+  const kandidat = pilihLebihAwal(alami, keras);
+  const minimal = new Date(acuan.getTime() + MENIT_MINIMAL_UNGGAH * SATU_MENIT_MS);
+
+  if (kandidat.getTime() >= minimal.getTime()) {
+    return kandidat;
+  }
+  const batasMendadak = pilihLebihAwal(alami, startDateTime);
+  return batasMendadak.getTime() >= minimal.getTime() ? batasMendadak : minimal;
+}
+
 /** Tenggat saat pesanan baru dibuat. */
 export function tenggatAwal(createdAt: Date, startDateTime: Date): Date {
   const alami = new Date(createdAt.getTime() + JAM_UPLOAD_PERTAMA * SATU_JAM_MS);
-  return pilihLebihAwal(alami, batasKerasTenggat(startDateTime));
+  return hitungTenggat(createdAt, alami, startDateTime);
 }
 
 /** Tenggat baru setelah admin menolak berkas. */
 export function tenggatSetelahDitolak(sekarang: Date, startDateTime: Date): Date {
   const alami = new Date(sekarang.getTime() + JAM_SETELAH_DITOLAK * SATU_JAM_MS);
-  return pilihLebihAwal(alami, batasKerasTenggat(startDateTime));
+  return hitungTenggat(sekarang, alami, startDateTime);
 }
 
 export type DeadlineView = {
