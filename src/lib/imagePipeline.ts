@@ -65,7 +65,15 @@ export function unggahSatuGambar(namaField = 'file') {
       fields: 20,
     },
     fileFilter: (_req, file, cb) => {
-      const diizinkan = ['image/jpeg', 'image/png', 'image/webp'];
+      /* Klien multipart tertentu (misalnya Dart http.MultipartFile.fromBytes
+         tanpa contentType) mengirim application/octet-stream. Isi berkas asli
+         tetap divalidasi ketat lewat magic bytes di normalisasiGambar. */
+      const diizinkan = [
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'application/octet-stream',
+      ];
       if (!diizinkan.includes(file.mimetype)) {
         cb(
           new AppError(
