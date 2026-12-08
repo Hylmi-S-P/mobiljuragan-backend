@@ -174,7 +174,32 @@ export const adminRefundController = {
       if (body.namaBank !== undefined) data.namaBank = body.namaBank;
       if (body.nomorRekening !== undefined) data.nomorRekening = body.nomorRekening;
       if (body.namaPemilik !== undefined) data.namaPemilik = body.namaPemilik;
-      if (body.buktiMediaId !== undefined) data.buktiMediaId = body.buktiMediaId;
+      if (body.buktiMediaId !== undefined) {
+        const buktiId = body.buktiMediaId.trim();
+        if (!buktiId) {
+          data.buktiMediaId = null;
+        } else {
+          if (
+            !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(
+              buktiId,
+            )
+          ) {
+            throw new AppError('MEDIA_INVALID', 'ID media bukti transfer tidak valid.', 400);
+          }
+          const media = await db.mediaObject.findUnique({ where: { id: buktiId } });
+          if (!media) {
+            throw new AppError('MEDIA_NOT_FOUND', 'Berkas bukti transfer tidak ditemukan.', 404);
+          }
+          if (media.kategori !== 'PAYMENT_PROOF') {
+            throw new AppError(
+              'MEDIA_CATEGORY_MISMATCH',
+              'Berkas media harus berkategori bukti transfer.',
+              400,
+            );
+          }
+          data.buktiMediaId = media.id;
+        }
+      }
       if (body.catatan !== undefined) {
         data.alasan = refund.alasan
           ? `${refund.alasan} | Catatan admin: ${body.catatan}`
@@ -186,12 +211,9 @@ export const adminRefundController = {
       );
 
       if (body.status !== undefined && body.konfirmasiDana === undefined) {
-        if (
-          body.status === RefundStatus.SELESAI &&
-          !body.buktiMediaId &&
-          !refund.buktiMediaId &&
-          !body.catatan
-        ) {
+        const adaBuktiMedia =
+          data.buktiMediaId !== undefined ? Boolean(data.buktiMediaId) : Boolean(refund.buktiMediaId);
+        if (body.status === RefundStatus.SELESAI && !adaBuktiMedia && !body.catatan) {
           throw new AppError(
             'REFUND_PROOF_OR_NOTE_REQUIRED',
             'Menutup pengembalian dana wajib menyertakan bukti transfer atau catatan penyelesaian.',

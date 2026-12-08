@@ -162,10 +162,18 @@ export const adminCustomerModel = {
     namaBaru: string;
     namaLama: string;
   }) {
-    return db.user.update({
-      where: { id: input.userId },
-      data: { fullName: input.namaBaru },
-      select: { id: true, fullName: true, phoneNumber: true, updatedAt: true },
+    return db.$transaction(async (tx) => {
+      const target = await tx.user.findFirst({
+        where: { id: input.userId, role: UserRole.CUSTOMER },
+        select: { id: true },
+      });
+      if (!target) return null;
+
+      return tx.user.update({
+        where: { id: target.id },
+        data: { fullName: input.namaBaru },
+        select: { id: true, fullName: true, phoneNumber: true, updatedAt: true },
+      });
     });
   },
 
@@ -185,11 +193,21 @@ export const adminCustomerModel = {
    * ini, satu-satunya jalan adalah menunggu 15 menit.
    */
   async bukaKunci(userId: string) {
-    const user = await db.user.update({
-      where: { id: userId },
-      data: { failedLoginAttempts: 0, lockedUntil: null },
-      select: { id: true, phoneNumber: true, fullName: true },
+    const user = await db.$transaction(async (tx) => {
+      const target = await tx.user.findFirst({
+        where: { id: userId, role: UserRole.CUSTOMER },
+        select: { id: true },
+      });
+      if (!target) return null;
+
+      return tx.user.update({
+        where: { id: target.id },
+        data: { failedLoginAttempts: 0, lockedUntil: null },
+        select: { id: true, phoneNumber: true, fullName: true },
+      });
     });
+    if (!user) return null;
+
     if (user.phoneNumber) {
       await db.phoneGuard
         .deleteMany({ where: { phoneNumber: user.phoneNumber } })
@@ -200,13 +218,21 @@ export const adminCustomerModel = {
 
   /** Menonaktifkan akun tanpa menghapus data pesanannya. */
   async ubahStatusAktif(userId: string, isActive: boolean) {
-    return db.user.update({
-      where: { id: userId },
-      data: {
-        isActive,
-        ...(isActive === false ? { tokenVersion: { increment: 1 } } : {}),
-      },
-      select: { id: true, fullName: true, phoneNumber: true, isActive: true, tokenVersion: true },
+    return db.$transaction(async (tx) => {
+      const target = await tx.user.findFirst({
+        where: { id: userId, role: UserRole.CUSTOMER },
+        select: { id: true },
+      });
+      if (!target) return null;
+
+      return tx.user.update({
+        where: { id: target.id },
+        data: {
+          isActive,
+          ...(isActive === false ? { tokenVersion: { increment: 1 } } : {}),
+        },
+        select: { id: true, fullName: true, phoneNumber: true, isActive: true, tokenVersion: true },
+      });
     });
   },
 
@@ -217,10 +243,18 @@ export const adminCustomerModel = {
    * mengganti kata sandi hanya untuk mengeluarkan sesi yang mencurigakan.
    */
   async cabutSesi(userId: string) {
-    return db.user.update({
-      where: { id: userId },
-      data: { tokenVersion: { increment: 1 } },
-      select: { id: true, tokenVersion: true },
+    return db.$transaction(async (tx) => {
+      const target = await tx.user.findFirst({
+        where: { id: userId, role: UserRole.CUSTOMER },
+        select: { id: true },
+      });
+      if (!target) return null;
+
+      return tx.user.update({
+        where: { id: target.id },
+        data: { tokenVersion: { increment: 1 } },
+        select: { id: true, tokenVersion: true },
+      });
     });
   },
 
@@ -263,6 +297,11 @@ export const adminCustomerModel = {
     ]);
 
     return { items, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
+  },
+
+  /** Menghitung jumlah baris mediaObject yang masih mereferensikan objectKey tertentu. */
+  countMediaReferences(objectKey: string) {
+    return db.mediaObject.count({ where: { objectKey } });
   },
 
   /**
@@ -347,8 +386,16 @@ export const adminCustomerModel = {
         await tx.phoneGuard.deleteMany({ where: { phoneNumber: target.phoneNumber } });
       }
 
+      let mediaKeysToDelete: string[] = [];
       if (mediaRows.length > 0) {
         await tx.mediaObject.deleteMany({ where: { ownerUserId: userId } });
+        const uniqueKeys = Array.from(new Set(mediaRows.map((m) => m.objectKey)));
+        const stillReferenced = await tx.mediaObject.findMany({
+          where: { objectKey: { in: uniqueKeys } },
+          select: { objectKey: true },
+        });
+        const referencedSet = new Set(stillReferenced.map((m) => m.objectKey));
+        mediaKeysToDelete = uniqueKeys.filter((key) => !referencedSet.has(key));
       }
 
       let releasedVehicles = 0;
@@ -415,7 +462,7 @@ export const adminCustomerModel = {
         deletedTickets: ticketIds.length,
         releasedVehicles,
         releasedDrivers,
-        mediaKeys: mediaRows.map((m) => m.objectKey),
+        mediaKeys: mediaKeysToDelete,
       };
     });
   },

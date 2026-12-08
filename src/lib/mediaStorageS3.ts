@@ -1,5 +1,6 @@
 import type { Readable } from 'node:stream';
 import { AppError } from './response.js';
+import { logger } from '../logger.js';
 
 /**
  * Adapter penyimpanan objek berbasis S3.
@@ -79,9 +80,10 @@ function galatS3(aksi: string, error: unknown): AppError {
     return new AppError('MEDIA_NOT_FOUND', 'Berkas media tidak ditemukan di penyimpanan.', 404);
   }
 
+  logger.error({ aksi, nama, pesan }, '[S3] Operasi penyimpanan objek gagal.');
   return new AppError(
     'MEDIA_STORAGE_ERROR',
-    `Penyimpanan objek gagal saat ${aksi}: ${pesan}`,
+    `Penyimpanan objek gagal saat ${aksi} berkas. Silakan coba lagi.`,
     502,
   );
 }

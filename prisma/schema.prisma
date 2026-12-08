@@ -874,9 +874,9 @@ model BookingDocument {
 model MediaObject {
   id String @id @default(uuid())
 
-  /// SHA-256 isi berkas setelah normalisasi. Unik supaya unggahan berkas yang
-  /// sama tidak menyimpan salinan kedua.
-  sha256 String @unique @db.Char(64)
+  /// SHA-256 isi berkas setelah normalisasi. Dipakai untuk deduplikasi blob fisik
+  /// `objectKey`, sementara kepemilikan dan kategori tetap terpisah per baris unggahan.
+  sha256 String @db.Char(64)
 
   /// Jalur objek relatif di penyimpanan, misalnya media/2026/11/<sha256>.webp
   objectKey String @db.VarChar(255)
@@ -902,6 +902,8 @@ model MediaObject {
 
   createdAt DateTime @default(now())
 
+  @@index([sha256])
+  @@index([objectKey])
   @@index([kategori])
   @@index([ownerUserId])
   @@index([createdAt])

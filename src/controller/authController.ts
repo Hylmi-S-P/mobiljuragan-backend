@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { UserRole } from '../generated/prisma/client.js';
 import {
   authModel,
   OTP_BLOCK_MINUTES,
@@ -194,6 +195,13 @@ export const authController = {
       }
 
       if (!inginDaftar && user) {
+        if (user.role !== UserRole.CUSTOMER) {
+          throw new AppError(
+            'CUSTOMER_ONLY',
+            'Akun staf/admin hanya dapat masuk melalui portal admin.',
+            403,
+          );
+        }
         if (!user.isActive) {
           throw new AppError(
             'ACCOUNT_INACTIVE',
@@ -306,7 +314,7 @@ export const authController = {
       await cocokkanKode(phoneNumber, otp, kodeAktif.otpHash, kodeAktif.id);
 
       const user = await authModel.findUserByPhoneNumber(phoneNumber);
-      if (!user) {
+      if (!user || user.role !== UserRole.CUSTOMER) {
         throw new AppError('INVALID_CREDENTIALS', 'Nomor atau kode tidak sesuai.', 401);
       }
 

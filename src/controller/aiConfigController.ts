@@ -20,6 +20,8 @@ import {
   resolveClientNetworkAffinity,
   sanitizeAiConfigForClient,
 } from '../lib/ai/gatewayConfig.js';
+import { pastikanUrlGatewayAman } from '../lib/ai/gatewayUrlValidator.js';
+import { AppError } from '../lib/response.js';
 import type {
   AiGatewayLogEntry,
   AiGatewayLogEvent,
@@ -168,35 +170,72 @@ export async function updateAiConfig(req: Request, res: Response): Promise<void>
       return;
     }
 
+    let safeGatewayUrl: string | undefined;
+    if (hasNonEmptyString(gatewayUrl)) {
+      safeGatewayUrl = await pastikanUrlGatewayAman(gatewayUrl, 'gatewayUrl');
+    }
+    let safeFallbackGatewayUrl: string | undefined;
+    if (hasNonEmptyString(fallbackGatewayUrl)) {
+      safeFallbackGatewayUrl = await pastikanUrlGatewayAman(
+        fallbackGatewayUrl,
+        'fallbackGatewayUrl',
+      );
+    }
+    let safeProxyUrl: string | undefined;
+    if (proxyUrl !== undefined) {
+      const trimmedProxy = String(proxyUrl).trim();
+      safeProxyUrl = trimmedProxy
+        ? await pastikanUrlGatewayAman(trimmedProxy, 'proxyUrl')
+        : '';
+    }
+
+    let validTemperature: number | undefined;
+    if (temperature !== undefined) {
+      const t = Number(temperature);
+      if (!Number.isFinite(t) || t < 0 || t > 2) {
+        res.status(400).json({
+          status: 'error',
+          message: 'Temperature harus berada di antara 0 dan 2.',
+        });
+        return;
+      }
+      validTemperature = t;
+    }
+
+    let validMaxTokens: number | undefined;
+    if (maxTokens !== undefined) {
+      const m = Number(maxTokens);
+      if (!Number.isInteger(m) || m < 64 || m > 8192) {
+        res.status(400).json({
+          status: 'error',
+          message: 'maxTokens harus bilangan bulat antara 64 dan 8192.',
+        });
+        return;
+      }
+      validMaxTokens = m;
+    }
+
     const updated = await db.aiSetting.upsert({
       where: { id: 'default' },
       update: {
-        ...(hasNonEmptyString(gatewayUrl) ? { gatewayUrl: gatewayUrl.trim() } : {}),
+        ...(safeGatewayUrl ? { gatewayUrl: safeGatewayUrl } : {}),
         ...(hasNonEmptyString(apiKey) ? { apiKey: apiKey.trim() } : {}),
         ...(hasNonEmptyString(activeModel) ? { activeModel: activeModel.trim() } : {}),
         ...(hasNonEmptyString(fallbackModel) ? { fallbackModel: fallbackModel.trim() } : {}),
-        ...(hasNonEmptyString(fallbackGatewayUrl)
-          ? { fallbackGatewayUrl: fallbackGatewayUrl.trim() }
-          : {}),
+        ...(safeFallbackGatewayUrl ? { fallbackGatewayUrl: safeFallbackGatewayUrl } : {}),
         ...(hasNonEmptyString(fallbackApiKey) ? { fallbackApiKey: fallbackApiKey.trim() } : {}),
         ...(autoFallbackEnabled !== undefined
           ? { autoFallbackEnabled: Boolean(autoFallbackEnabled) }
           : {}),
-        ...(proxyUrl !== undefined ? { proxyUrl: String(proxyUrl).trim() } : {}),
+        ...(safeProxyUrl !== undefined ? { proxyUrl: safeProxyUrl } : {}),
         ...(systemPrompt !== undefined ? { systemPrompt: String(systemPrompt) } : {}),
-        ...(temperature !== undefined && !isNaN(Number(temperature))
-          ? { temperature: Number(temperature) }
-          : {}),
-        ...(maxTokens !== undefined && !isNaN(Number(maxTokens))
-          ? { maxTokens: Number(maxTokens) }
-          : {}),
+        ...(validTemperature !== undefined ? { temperature: validTemperature } : {}),
+        ...(validMaxTokens !== undefined ? { maxTokens: validMaxTokens } : {}),
         ...(enableRag !== undefined ? { enableRag: Boolean(enableRag) } : {}),
       },
       create: {
         id: 'default',
-        gatewayUrl: hasNonEmptyString(gatewayUrl)
-          ? gatewayUrl.trim()
-          : resolvedDefault.gatewayUrl,
+        gatewayUrl: safeGatewayUrl ?? resolvedDefault.gatewayUrl,
         apiKey: hasNonEmptyString(apiKey) ? apiKey.trim() : '',
         activeModel: hasNonEmptyString(activeModel)
           ? activeModel.trim()
@@ -204,19 +243,15 @@ export async function updateAiConfig(req: Request, res: Response): Promise<void>
         fallbackModel: hasNonEmptyString(fallbackModel)
           ? fallbackModel.trim()
           : resolvedDefault.activeModel,
-        fallbackGatewayUrl: hasNonEmptyString(fallbackGatewayUrl)
-          ? fallbackGatewayUrl.trim()
-          : '',
+        fallbackGatewayUrl: safeFallbackGatewayUrl ?? '',
         fallbackApiKey: hasNonEmptyString(fallbackApiKey) ? fallbackApiKey.trim() : '',
         autoFallbackEnabled:
           autoFallbackEnabled !== undefined ? Boolean(autoFallbackEnabled) : true,
-        proxyUrl: proxyUrl ? String(proxyUrl).trim() : '',
+        proxyUrl: safeProxyUrl ?? '',
         healthStatus: 'HEALTHY',
         systemPrompt: systemPrompt ? String(systemPrompt) : 'Asisten MobilJuragan',
-        temperature:
-          temperature !== undefined && !isNaN(Number(temperature)) ? Number(temperature) : 0.7,
-        maxTokens:
-          maxTokens !== undefined && !isNaN(Number(maxTokens)) ? Number(maxTokens) : 1200,
+        temperature: validTemperature ?? 0.7,
+        maxTokens: validMaxTokens ?? 1200,
         enableRag: enableRag !== undefined ? Boolean(enableRag) : true,
       },
     });
@@ -229,6 +264,14 @@ export async function updateAiConfig(req: Request, res: Response): Promise<void>
       message: 'Konfigurasi AI Gateway & mitigasi kuota berhasil disimpan.',
     });
   } catch (error) {
+    if (error instanceof AppError) {
+      res.status(error.statusCode).json({
+        status: 'error',
+        error: { code: error.code, message: error.message },
+        message: error.message,
+      });
+      return;
+    }
     logger.error({ error }, 'Gagal memperbarui konfigurasi AI');
     res.status(500).json({ status: 'error', message: 'Gagal memperbarui konfigurasi AI.' });
   }
@@ -243,8 +286,9 @@ export async function checkAiGatewayHealth(req: Request, res: Response): Promise
     await ensureAiDefaults();
     const config = await db.aiSetting.findUnique({ where: { id: 'default' } });
     const { gatewayUrl, apiKey, activeModel } = resolve9RouterConfig(config);
+    const safeGatewayUrl = await pastikanUrlGatewayAman(gatewayUrl, 'gatewayUrl');
 
-    const targetUrl = `${gatewayUrl}/models`;
+    const targetUrl = `${safeGatewayUrl}/models`;
     const headers: Record<string, string> = {};
     if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
@@ -256,7 +300,12 @@ export async function checkAiGatewayHealth(req: Request, res: Response): Promise
     let message = 'Gateway dan provider AI dalam kondisi sehat dan siap melayani.';
 
     try {
-      const pingRes = await fetch(targetUrl, { method: 'GET', headers, signal: controller.signal });
+      const pingRes = await fetch(targetUrl, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+        redirect: 'error',
+      });
       clearTimeout(timeout);
       statusCode = pingRes.status;
 
@@ -315,6 +364,14 @@ export async function checkAiGatewayHealth(req: Request, res: Response): Promise
       },
     });
   } catch (error) {
+    if (error instanceof AppError) {
+      res.status(error.statusCode).json({
+        status: 'error',
+        error: { code: error.code, message: error.message },
+        message: error.message,
+      });
+      return;
+    }
     logger.error({ error }, 'Gagal memeriksa kesehatan AI Gateway');
     res.status(500).json({ status: 'error', message: 'Gagal memeriksa kesehatan AI Gateway.' });
   }
@@ -614,6 +671,11 @@ export async function testChatSandbox(req: Request, res: Response): Promise<void
 
     const historyMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
     if (Array.isArray(history)) {
+      if (history.length > 30) {
+        res.status(400).json({ status: 'error', message: 'Riwayat percakapan terlalu panjang.' });
+        return;
+      }
+      let totalChars = 0;
       for (const h of history.slice(-6)) {
         if (
           h &&
@@ -621,7 +683,16 @@ export async function testChatSandbox(req: Request, res: Response): Promise<void
           typeof h.content === 'string' &&
           h.content.trim()
         ) {
-          historyMessages.push({ role: h.role, content: h.content.trim() });
+          const isi = h.content.trim();
+          if (isi.length > 1000 || totalChars + isi.length > 4000) {
+            res.status(400).json({
+              status: 'error',
+              message: 'Panjang isi riwayat percakapan melebihi batas.',
+            });
+            return;
+          }
+          totalChars += isi.length;
+          historyMessages.push({ role: h.role, content: isi });
         }
       }
     }

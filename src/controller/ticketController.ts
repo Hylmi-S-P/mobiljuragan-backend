@@ -151,6 +151,7 @@ export const ticketController = {
   async updateStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
       const { id } = req.params;
+      const actor = req.user!;
       const rawStatus = (req.body?.status as string | undefined)?.toUpperCase();
 
       if (!rawStatus || !STATUS_VALUES.includes(rawStatus as TicketStatus)) {
@@ -164,6 +165,14 @@ export const ticketController = {
       const existing = await ticketModel.findById(id);
       if (!existing) {
         throw new AppError('TICKET_NOT_FOUND', `Tiket dengan ID '${id}' tidak ditemukan.`, 404);
+      }
+
+      if (existing.assignedAdminId && existing.assignedAdminId !== actor.userId) {
+        throw new AppError(
+          'TICKET_ASSIGNED_TO_OTHER',
+          'Tiket ini sedang dipegang admin lain.',
+          409,
+        );
       }
 
       /* Tiket yang sudah ditutup tidak boleh dibuka lagi.
@@ -550,8 +559,16 @@ export const ticketController = {
         throw new AppError('TICKET_NOT_FOUND', `Tiket dengan ID '${id}' tidak ditemukan.`, 404);
       }
 
-      if (ticket.customerId !== actor.userId && actor.role === UserRole.CUSTOMER) {
-        throw new AppError('FORBIDDEN', 'Anda tidak memiliki hak akses untuk tiket ini.', 403);
+      if (actor.role === UserRole.CUSTOMER) {
+        if (ticket.customerId !== actor.userId) {
+          throw new AppError('FORBIDDEN', 'Anda tidak memiliki hak akses untuk tiket ini.', 403);
+        }
+      } else if (
+        actor.role === UserRole.ADMIN &&
+        ticket.assignedAdminId &&
+        ticket.assignedAdminId !== actor.userId
+      ) {
+        throw new AppError('FORBIDDEN', 'Tiket ini sedang ditangani oleh admin lain.', 403);
       }
 
       sendSuccess(res, ticket);
@@ -763,7 +780,7 @@ export const ticketController = {
         throw new AppError('TICKET_NOT_FOUND', `Tiket dengan ID '${id}' tidak ditemukan.`, 404);
       }
 
-      if (existing.customerId !== actor.userId && actor.role === UserRole.CUSTOMER) {
+      if (actor.role !== UserRole.CUSTOMER || existing.customerId !== actor.userId) {
         throw new AppError('FORBIDDEN', 'Anda tidak memiliki hak akses untuk tiket ini.', 403);
       }
 
@@ -839,9 +856,25 @@ export const ticketController = {
         throw new AppError('TICKET_NOT_FOUND', `Tiket dengan ID '${id}' tidak ditemukan.`, 404);
       }
 
-      // Hanya pemilik tiket yang boleh menyerahkan tiketnya sendiri.
-      if (existing.customerId !== actor.userId && actor.role === UserRole.CUSTOMER) {
-        throw new AppError('FORBIDDEN', 'Anda tidak memiliki hak akses untuk tiket ini.', 403);
+      // Pelanggan hanya boleh menyerahkan tiket miliknya; admin hanya tiket bebas atau miliknya.
+      if (actor.role === UserRole.CUSTOMER) {
+        if (existing.customerId !== actor.userId) {
+          throw new AppError('FORBIDDEN', 'Anda tidak memiliki hak akses untuk tiket ini.', 403);
+        }
+      } else if (existing.assignedAdminId && existing.assignedAdminId !== actor.userId) {
+        throw new AppError(
+          'TICKET_ASSIGNED_TO_OTHER',
+          'Tiket ini sedang dipegang admin lain.',
+          409,
+        );
+      }
+
+      if (TIKET_FINAL.includes(existing.status)) {
+        throw new AppError(
+          'TICKET_CLOSED',
+          'Tiket yang sudah selesai atau ditutup tidak dapat dialihkan ke admin.',
+          409,
+        );
       }
 
       const berubah = await ticketModel.handoverToHuman(id, new Date());
@@ -885,7 +918,15 @@ export const ticketController = {
         throw new AppError('TICKET_NOT_FOUND', `Tiket dengan ID '${id}' tidak ditemukan.`, 404);
       }
 
-      if (existing.customerId !== actor.userId && actor.role === UserRole.CUSTOMER) {
+      if (actor.role !== UserRole.CUSTOMER) {
+        throw new AppError(
+          'TICKET_CLOSE_BY_SYSTEM',
+          'Tiket diselesaikan atau ditutup otomatis oleh sistem setelah pelanggan menyatakan selesai atau tidak ada balasan selama 24 jam.',
+          409,
+        );
+      }
+
+      if (existing.customerId !== actor.userId) {
         throw new AppError('FORBIDDEN', 'Anda tidak memiliki hak akses untuk tiket ini.', 403);
       }
 

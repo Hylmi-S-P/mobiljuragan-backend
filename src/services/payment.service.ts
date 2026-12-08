@@ -18,7 +18,14 @@ import { BOOKING_BLOCKING_STATUSES, isFinalBookingStatus } from '../lib/bookingS
 import { hitungNominalRefund, jenisRefund } from '../lib/refund.js';
 import { ticketModel } from '../model/ticketModel.js';
 import { generateDynamicQris } from '../utils/qris.js';
-import { simpanMediaDariBase64, segarkanTautanPrivat, tautanStabil } from '../lib/mediaService.js';
+import {
+  ekstrakMediaId,
+  hapusMediaJikaYatim,
+  segarkanTautanPrivat,
+  simpanMediaDariBase64,
+  tautanStabil,
+  validasiKepemilikanMedia,
+} from '../lib/mediaService.js';
 
 /** Identitas pemanggil yang sudah lolos `requireAuth`. */
 export type PaymentActor = { userId: string; role: UserRole };
@@ -152,21 +159,37 @@ async function daftarDenganBuktiSegar<T extends { proofImageUrl?: string | null 
 async function selesaikanBuktiTransfer(
   params: UploadProofParams,
   customerId: string,
-): Promise<string | null> {
+  actor: PaymentActor,
+): Promise<{ url: string | null; createdMediaId: string | null }> {
+  const isStaff = actor.role === UserRole.SUPER_ADMIN || actor.role === UserRole.ADMIN;
+
   if (params.proofMediaId) {
-    const media = await db.mediaObject.findUnique({ where: { id: params.proofMediaId } });
-    if (!media) {
-      throw new AppError('MEDIA_NOT_FOUND', 'Berkas bukti transfer tidak ditemukan.', 404);
-    }
-    return tautanStabil(media.id);
+    const media = await validasiKepemilikanMedia({
+      mediaId: params.proofMediaId,
+      kategoriDiizinkan: ['PAYMENT_PROOF'],
+      ownerUserId: customerId,
+      isStaff,
+    });
+    return { url: tautanStabil(media.id), createdMediaId: null };
   }
 
-  if (!params.proofImageUrl) return null;
+  if (!params.proofImageUrl) return { url: null, createdMediaId: null };
 
   const nilai = params.proofImageUrl.trim();
 
-  // Sudah berupa tautan media internal: pakai apa adanya.
-  if (nilai.startsWith('/api/v1/media/')) return nilai;
+  if (nilai.startsWith('/api/v1/media/')) {
+    const mediaId = ekstrakMediaId(nilai);
+    if (!mediaId) {
+      throw new AppError('PROOF_INVALID', 'Format tautan media bukti transfer tidak valid.', 400);
+    }
+    const media = await validasiKepemilikanMedia({
+      mediaId,
+      kategoriDiizinkan: ['PAYMENT_PROOF'],
+      ownerUserId: customerId,
+      isStaff,
+    });
+    return { url: tautanStabil(media.id), createdMediaId: null };
+  }
 
   // Base64 lama: normalkan lewat sharp, simpan sebagai media, jangan ke kolom.
   if (nilai.startsWith('data:')) {
@@ -175,7 +198,7 @@ async function selesaikanBuktiTransfer(
       kategori: 'PAYMENT_PROOF',
       ownerUserId: customerId,
     });
-    return tautanStabil(media.id);
+    return { url: tautanStabil(media.id), createdMediaId: media.id };
   }
 
   throw new AppError(
@@ -461,13 +484,17 @@ export const paymentService = {
    */
   async uploadPaymentProof(paymentId: string, params: UploadProofParams, actor: PaymentActor) {
     /*
-     * Kepemilikan diperiksa lebih dulu, sebelum berkas apa pun ditulis ke
-     * penyimpanan. Tanpa urutan ini, orang yang tidak berhak tetap bisa
-     * menitipkan berkas ke disk lewat ID pembayaran milik orang lain.
+     * Kepemilikan dan status diperiksa lebih dulu, sebelum berkas apa pun
+     * didekode atau ditulis ke penyimpanan. Tanpa urutan ini, pihak tak berhak
+     * atau tagihan final tetap memicu decode sharp dan penulisan file ke disk.
      */
     const pemilik = await db.payment.findUnique({
       where: { id: paymentId },
-      select: { booking: { select: { customerId: true } } },
+      select: {
+        status: true,
+        expiresAt: true,
+        booking: { select: { customerId: true, status: true } },
+      },
     });
 
     if (!pemilik) {
@@ -476,105 +503,140 @@ export const paymentService = {
 
     pastikanBolehAkses(pemilik.booking.customerId, actor);
 
-    const tautanBukti = await selesaikanBuktiTransfer(params, pemilik.booking.customerId);
+    if (pemilik.status === PaymentStatus.PAID) {
+      throw new AppError(
+        'PAYMENT_ALREADY_SETTLED',
+        'Pembayaran sudah lunas dan tidak perlu mengunggah bukti lagi.',
+        400,
+      );
+    }
 
-    return db.$transaction(async (tx) => {
-      const payment = await tx.payment.findUnique({
-        where: { id: paymentId },
-        include: { booking: true },
-      });
+    if (pemilik.expiresAt && pemilik.expiresAt.getTime() < Date.now()) {
+      throw new AppError(
+        'PAYMENT_EXPIRED',
+        'Batas waktu pembayaran sudah lewat. Pesanan ini dibatalkan otomatis; silakan buat pesanan baru.',
+        409,
+      );
+    }
 
-      if (!payment) {
-        throw new AppError('PAYMENT_NOT_FOUND', `Pembayaran '${paymentId}' tidak ditemukan.`, 404);
-      }
+    if (isFinalBookingStatus(pemilik.booking.status)) {
+      throw new AppError(
+        'BOOKING_NOT_PAYABLE',
+        'Pesanan ini sudah ditutup, jadi bukti transfer tidak bisa diunggah lagi.',
+        409,
+      );
+    }
 
-      if (payment.status === PaymentStatus.PAID) {
-        throw new AppError(
-          'PAYMENT_ALREADY_SETTLED',
-          'Pembayaran sudah lunas dan tidak perlu mengunggah bukti lagi.',
-          400,
-        );
-      }
+    const { url: tautanBukti, createdMediaId } = await selesaikanBuktiTransfer(
+      params,
+      pemilik.booking.customerId,
+      actor,
+    );
 
-      /*
-       * Batas waktu ditegakkan di sini, bukan hanya oleh penjadwal. Tanpa
-       * pemeriksaan ini, bukti transfer yang diunggah setelah tenggat tetap
-       * diterima selama sapuan lima menit belum berjalan.
-       */
-      if (payment.expiresAt && payment.expiresAt.getTime() < Date.now()) {
-        throw new AppError(
-          'PAYMENT_EXPIRED',
-          'Batas waktu pembayaran sudah lewat. Pesanan ini dibatalkan otomatis; silakan buat pesanan baru.',
-          409,
-        );
-      }
+    try {
+      return await db.$transaction(async (tx) => {
+        const payment = await tx.payment.findUnique({
+          where: { id: paymentId },
+          include: { booking: true },
+        });
 
-      pastikanBolehAkses(payment.booking.customerId, actor);
+        if (!payment) {
+          throw new AppError('PAYMENT_NOT_FOUND', `Pembayaran '${paymentId}' tidak ditemukan.`, 404);
+        }
 
-      /* Pesanan yang sudah ditutup tidak boleh menerima bukti baru: uangnya
-         sudah masuk antrean pengembalian, bukan tagihan yang masih berjalan. */
-      if (isFinalBookingStatus(payment.booking.status)) {
-        throw new AppError(
-          'BOOKING_NOT_PAYABLE',
-          'Pesanan ini sudah ditutup, jadi bukti transfer tidak bisa diunggah lagi.',
-          409,
-        );
-      }
+        if (payment.status === PaymentStatus.PAID) {
+          throw new AppError(
+            'PAYMENT_ALREADY_SETTLED',
+            'Pembayaran sudah lunas dan tidak perlu mengunggah bukti lagi.',
+            400,
+          );
+        }
 
-      const updated = await tx.payment.update({
-        where: { id: paymentId },
-        data: {
-          proofImageUrl: tautanBukti ?? payment.proofImageUrl,
-          senderAccount: params.senderAccount || payment.senderAccount,
-          bankName: params.bankName || payment.bankName,
-          status: PaymentStatus.PENDING_VERIFICATION,
-          verifiedAt: null,
-          verifiedBy: null,
-          notes: null,
-        },
-        include: {
-          booking: {
-            include: {
-              vehicle: paymentVehicleSummary,
-              customer: {
-                select: { id: true, fullName: true, phoneNumber: true },
+        /*
+         * Batas waktu ditegakkan di sini, bukan hanya oleh penjadwal. Tanpa
+         * pemeriksaan ini, bukti transfer yang diunggah setelah tenggat tetap
+         * diterima selama sapuan lima menit belum berjalan.
+         */
+        if (payment.expiresAt && payment.expiresAt.getTime() < Date.now()) {
+          throw new AppError(
+            'PAYMENT_EXPIRED',
+            'Batas waktu pembayaran sudah lewat. Pesanan ini dibatalkan otomatis; silakan buat pesanan baru.',
+            409,
+          );
+        }
+
+        pastikanBolehAkses(payment.booking.customerId, actor);
+
+        /* Pesanan yang sudah ditutup tidak boleh menerima bukti baru: uangnya
+           sudah masuk antrean pengembalian, bukan tagihan yang masih berjalan. */
+        if (isFinalBookingStatus(payment.booking.status)) {
+          throw new AppError(
+            'BOOKING_NOT_PAYABLE',
+            'Pesanan ini sudah ditutup, jadi bukti transfer tidak bisa diunggah lagi.',
+            409,
+          );
+        }
+
+        const updated = await tx.payment.update({
+          where: { id: paymentId },
+          data: {
+            proofImageUrl: tautanBukti ?? payment.proofImageUrl,
+            senderAccount: params.senderAccount || payment.senderAccount,
+            bankName: params.bankName || payment.bankName,
+            status: PaymentStatus.PENDING_VERIFICATION,
+            verifiedAt: null,
+            verifiedBy: null,
+            notes: null,
+          },
+          include: {
+            booking: {
+              include: {
+                vehicle: paymentVehicleSummary,
+                customer: {
+                  select: { id: true, fullName: true, phoneNumber: true },
+                },
               },
             },
           },
-        },
-      });
+        });
 
-      /*
-       * Tidak ada riwayat status yang ditulis di sini: status pesanan memang
-       * tidak berubah saat bukti diunggah. Mencatat fromStatus == toStatus
-       * membuat garis waktu pelanggan menampilkan transisi palsu. Jejaknya
-       * cukup di audit log di bawah.
-       */
+        /*
+         * Tidak ada riwayat status yang ditulis di sini: status pesanan memang
+         * tidak berubah saat bukti diunggah. Mencatat fromStatus == toStatus
+         * membuat garis waktu pelanggan menampilkan transisi palsu. Jejaknya
+         * cukup di audit log di bawah.
+         */
 
-      await tx.auditLog.create({
-        data: {
-          actorId: params.actorUserId || payment.booking.customerId,
-          action: 'UPLOAD_PAYMENT_PROOF',
-          entityType: 'Payment',
-          entityId: payment.id,
-          metadata: {
-            bookingCode: payment.booking.bookingCode,
-            /*
-             * Isi berkas sengaja TIDAK dicatat di sini. Sebelumnya seluruh
-             * Base64 bukti transfer disalin ke audit_logs, sehingga satu foto
-             * tersimpan dua kali dan ikut terbawa di respons admin.
-             *
-             * Yang dicatat sekarang hanya panjang tautan media yang tersimpan,
-             * sebagai penanda bahwa bukti memang terlampir.
-             */
-            ukuranBukti: tautanBukti ? tautanBukti.length : 0,
-            bankName: params.bankName ?? null,
+        await tx.auditLog.create({
+          data: {
+            actorId: params.actorUserId || payment.booking.customerId,
+            action: 'UPLOAD_PAYMENT_PROOF',
+            entityType: 'Payment',
+            entityId: payment.id,
+            metadata: {
+              bookingCode: payment.booking.bookingCode,
+              /*
+               * Isi berkas sengaja TIDAK dicatat di sini. Sebelumnya seluruh
+               * Base64 bukti transfer disalin ke audit_logs, sehingga satu foto
+               * tersimpan dua kali dan ikut terbawa di respons admin.
+               *
+               * Yang dicatat sekarang hanya panjang tautan media yang tersimpan,
+               * sebagai penanda bahwa bukti memang terlampir.
+               */
+              ukuranBukti: tautanBukti ? tautanBukti.length : 0,
+              bankName: params.bankName ?? null,
+            },
           },
-        },
-      });
+        });
 
-      return denganBuktiSegar(updated);
-    });
+        return denganBuktiSegar(updated);
+      });
+    } catch (error) {
+      if (createdMediaId) {
+        await hapusMediaJikaYatim(createdMediaId).catch(() => undefined);
+      }
+      throw error;
+    }
   },
 
   /**

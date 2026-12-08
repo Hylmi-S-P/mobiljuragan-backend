@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { UserRole } from '../generated/prisma/client.js';
 import { AppError, sendSuccess } from '../lib/response.js';
 import {
   hashPasswordPelanggan,
@@ -122,9 +123,9 @@ export const passwordController = {
 
       const user = await profilModel.ambilRingkasUntukLogin(phoneNumber);
 
-      /* Nomor tidak dikenal: tetap jalankan bcrypt terhadap hash tiruan, lalu
-         jawab dengan galat yang sama seperti kata sandi salah. */
-      if (!user) {
+      /* Nomor tidak dikenal atau bukan akun pelanggan: tetap jalankan bcrypt
+         terhadap hash tiruan, lalu jawab dengan galat yang sama. */
+      if (!user || user.role !== UserRole.CUSTOMER) {
         await verifyPassword(password, await siapkanHashTiruan()).catch(() => false);
         await authModel.catatKegagalanVerifikasi(phoneNumber, new Date());
         throw new AppError(

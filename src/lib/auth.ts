@@ -49,7 +49,7 @@ export interface AuthTokenPayload {
  * Menghasilkan 6-digit OTP acak.
  */
 export function generateOtp(): string {
-  return crypto.randomInt(100000, 999999).toString();
+  return crypto.randomInt(100000, 1000000).toString();
 }
 
 /**
@@ -65,7 +65,10 @@ export function hashOtp(otp: string): string {
  */
 export function verifyOtpHash(otp: string, storedHash: string): boolean {
   const computedHash = hashOtp(otp);
-  return crypto.timingSafeEqual(Buffer.from(computedHash), Buffer.from(storedHash));
+  const a = Buffer.from(computedHash, 'utf8');
+  const b = Buffer.from(storedHash, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 /**
@@ -123,12 +126,15 @@ export function signAuthToken(
   payload: AuthTokenPayload,
   expiresIn: string | number = '7d',
 ): string {
-  return jwt.sign(payload, JWT_SECRET, { expiresIn } as jwt.SignOptions);
+  return jwt.sign(payload, JWT_SECRET, {
+    expiresIn,
+    algorithm: 'HS256',
+  } as jwt.SignOptions);
 }
 
 /**
  * Memverifikasi dan mendekode token JWT.
  */
 export function verifyAuthToken(token: string): AuthTokenPayload {
-  return jwt.verify(token, JWT_SECRET) as AuthTokenPayload;
+  return jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as AuthTokenPayload;
 }

@@ -93,7 +93,62 @@ export function tautanStabil(mediaId: string): string {
 }
 
 /** Pola tautan media internal, dengan atau tanpa tanda tangan. */
-const POLA_TAUTAN_MEDIA = /^\/api\/v1\/media\/([0-9a-fA-F-]{36})(?:\?.*)?$/;
+const POLA_TAUTAN_MEDIA =
+  /^\/api\/v1\/media\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:\?.*)?$/;
+
+/** Mengekstrak UUID media dari tautan internal `/api/v1/media/<uuid>`. */
+export function ekstrakMediaId(nilai: string): string | null {
+  const cocok = POLA_TAUTAN_MEDIA.exec(nilai.trim());
+  return cocok ? cocok[1] : null;
+}
+
+/**
+ * Memastikan objek media ada, kategorinya sesuai, dan dimiliki pengguna yang berhak.
+ */
+export async function validasiKepemilikanMedia(params: {
+  mediaId: string;
+  kategoriDiizinkan: KategoriMedia[];
+  ownerUserId: string;
+  isStaff: boolean;
+}) {
+  const media = await db.mediaObject.findUnique({ where: { id: params.mediaId } });
+  if (!media) {
+    throw new AppError('MEDIA_NOT_FOUND', 'Berkas media tidak ditemukan.', 404);
+  }
+  if (!params.kategoriDiizinkan.includes(media.kategori as KategoriMedia)) {
+    throw new AppError(
+      'MEDIA_CATEGORY_MISMATCH',
+      'Kategori berkas media tidak sesuai untuk aksi ini.',
+      400,
+    );
+  }
+  if (!params.isStaff && media.ownerUserId !== params.ownerUserId) {
+    throw new AppError(
+      'FORBIDDEN',
+      'Anda tidak memiliki hak akses untuk menggunakan berkas media ini.',
+      403,
+    );
+  }
+  return media;
+}
+
+/**
+ * Menghapus catatan media jika transaksi DB pemanggil gagal, dan hanya menghapus
+ * blob fisik di penyimpanan bila tidak ada baris lain yang mereferensikan objectKey-nya.
+ */
+export async function hapusMediaJikaYatim(mediaId: string): Promise<void> {
+  const media = await db.mediaObject.findUnique({
+    where: { id: mediaId },
+    select: { id: true, objectKey: true },
+  });
+  if (!media) return;
+
+  await db.mediaObject.deleteMany({ where: { id: media.id } });
+  const sisa = await db.mediaObject.count({ where: { objectKey: media.objectKey } });
+  if (sisa === 0) {
+    await mediaStorage.hapus(media.objectKey).catch(() => false);
+  }
+}
 
 /**
  * Menyegarkan tautan bertanda tangan secara sinkron untuk field yang kategorinya
@@ -216,26 +271,30 @@ async function simpanGambarSiap(
   kategori: KategoriMedia,
   ownerUserId?: string | null,
 ) {
-  const objectKey = bentukObjectKey(gambar.sha256, gambar.ekstensi);
+  const blobAda = await db.mediaObject.findFirst({
+    where: { sha256: gambar.sha256 },
+    select: { objectKey: true },
+  });
+  const targetObjectKey = blobAda
+    ? blobAda.objectKey
+    : bentukObjectKey(gambar.sha256, gambar.ekstensi);
 
-  const sudahAda = await db.mediaObject.findUnique({ where: { sha256: gambar.sha256 } });
-  if (sudahAda) {
+  if (blobAda) {
     /*
-     * Objek sudah tercatat. Berkas fisiknya tetap dipastikan ada, karena isi
-     * folder penyimpanan bisa terhapus terpisah dari database.
+     * Blob fisik sudah tercatat. Pastikan berkasnya tetap tersedia di jalur
+     * yang sama, lalu buat baris metadata terpisah untuk pemilik & kategori baru.
      */
-    if (!(await mediaStorage.ada(sudahAda.objectKey))) {
-      await mediaStorage.simpan(objectKey, gambar.buffer);
+    if (!(await mediaStorage.ada(targetObjectKey))) {
+      await mediaStorage.simpan(targetObjectKey, gambar.buffer);
     }
-    return sudahAda;
+  } else {
+    await mediaStorage.simpan(targetObjectKey, gambar.buffer);
   }
-
-  await mediaStorage.simpan(objectKey, gambar.buffer);
 
   return db.mediaObject.create({
     data: {
       sha256: gambar.sha256,
-      objectKey,
+      objectKey: targetObjectKey,
       mimeType: gambar.mime,
       byteSize: gambar.byte,
       width: gambar.lebar,

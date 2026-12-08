@@ -1,6 +1,7 @@
+import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { userModel } from '../model/userModel.js';
-import { verifyPassword, signAuthToken } from '../lib/auth.js';
+import { hashPassword, verifyPassword, signAuthToken } from '../lib/auth.js';
 import { AppError, sendSuccess } from '../lib/response.js';
 import { logger } from '../logger.js';
 import { UserRole } from '../generated/prisma/client.js';
@@ -29,10 +30,17 @@ const MENIT_KUNCI = Number(process.env.LOGIN_LOCK_MINUTES ?? 15);
  * Tanpa ini, permintaan dengan username tidak terdaftar dijawab jauh lebih cepat
  * daripada username terdaftar dengan password salah.
  */
-const HASH_TIRUAN = '$2b$10$CwTycUXWue0Thq9StjUM0uJ8DrsdOSTGjSTZSXBzHiQvNnCz1r7Ie';
+let hashTiruanAdmin: string | null = null;
+
+async function siapkanHashTiruan(): Promise<string> {
+  if (!hashTiruanAdmin) {
+    hashTiruanAdmin = await hashPassword(crypto.randomBytes(24).toString('hex'));
+  }
+  return hashTiruanAdmin;
+}
 
 async function samakanWaktu(password: string): Promise<void> {
-  await verifyPassword(password, HASH_TIRUAN).catch(() => false);
+  await verifyPassword(password, await siapkanHashTiruan()).catch(() => false);
 }
 
 /** Pesan yang sama untuk semua kegagalan, supaya tidak membocorkan penyebabnya. */
@@ -166,6 +174,34 @@ export const adminAuthController = {
         },
         200,
       );
+    } catch (error) {
+      next(error);
+    }
+  },
+
+  async logout(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const user = req.user!;
+      await db.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: user.userId },
+          data: { tokenVersion: { increment: 1 } },
+        });
+        await tx.auditLog.create({
+          data: {
+            actorId: user.userId,
+            action: 'ADMIN_LOGOUT',
+            entityType: 'User',
+            entityId: user.userId,
+            metadata: {
+              ip: req.ip || req.socket.remoteAddress,
+              userAgent: req.headers['user-agent'],
+            },
+          },
+        });
+      });
+
+      sendSuccess(res, { message: 'Sesi admin berhasil dicabut.' }, 200);
     } catch (error) {
       next(error);
     }

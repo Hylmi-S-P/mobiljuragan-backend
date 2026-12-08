@@ -22,7 +22,8 @@ export type ActionIdentitas =
   | 'PASSWORD_LOGIN_SUCCESS'
   | 'PASSWORD_LOGIN_FAILED'
   | 'SESSIONS_REVOKED'
-  | 'ACCOUNT_STATUS_CHANGED';
+  | 'ACCOUNT_STATUS_CHANGED'
+  | 'ACCOUNT_UNLOCKED';
 
 export interface KonteksPermintaan {
   ipAddress?: string | null;

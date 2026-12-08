@@ -3,6 +3,7 @@ import {
   generateConversationTraceId,
   recordGatewayLog,
 } from './gatewayConfig.js';
+import { pastikanUrlGatewayAman } from './gatewayUrlValidator.js';
 
 export interface OpenAiToolDefinition {
   type: 'function';
@@ -251,11 +252,14 @@ export async function callGatewayCompletion(input: {
       bodyPayload.tool_choice = input.toolChoice ?? 'auto';
     }
 
-    const res = await fetch(`${input.gatewayUrl.replace(/\/+$/, '')}/chat/completions`, {
+    const safeGatewayUrl = await pastikanUrlGatewayAman(input.gatewayUrl, 'gatewayUrl');
+
+    const res = await fetch(`${safeGatewayUrl}/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify(bodyPayload),
       signal: controller.signal,
+      redirect: 'error',
     });
 
     const latencyMs = Date.now() - t0;

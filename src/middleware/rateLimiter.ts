@@ -79,6 +79,26 @@ export const bookingCreateRateLimiter = rateLimit({
  * Batasnya longgar karena alur normal memang mengunggah beberapa berkas: tiga
  * dokumen sewa sekaligus, lalu bukti transfer, lalu foto armada oleh staf.
  */
+const lastUploadAuditByKey = new Map<string, number>();
+
+function bolehCatatAuditUpload(key: string): boolean {
+  const now = Date.now();
+  const prev = lastUploadAuditByKey.get(key);
+  if (prev !== undefined && now - prev < 60_000) {
+    return false;
+  }
+  if (lastUploadAuditByKey.size > 2000) {
+    for (const [k, ts] of lastUploadAuditByKey) {
+      if (now - ts >= 60_000) lastUploadAuditByKey.delete(k);
+    }
+    if (lastUploadAuditByKey.size > 2000) {
+      lastUploadAuditByKey.clear();
+    }
+  }
+  lastUploadAuditByKey.set(key, now);
+  return true;
+}
+
 export const uploadRateLimiter = rateLimit({
   windowMs: 10 * 60 * 1000, // 10 menit
   /* Bisa diturunkan lewat env supaya batasnya bisa diuji tanpa mengunggah
@@ -89,28 +109,49 @@ export const uploadRateLimiter = rateLimit({
   keyGenerator: (req) =>
     req.user?.userId || (req.ip ? ipKeyGenerator(req.ip) : 'tanpa-identitas'),
   handler: (req, res) => {
-    /* Dicatat supaya pemblokiran bisa ditelusuri: tanpa catatan, "terlalu banyak"
-       tidak bisa dibedakan dari gangguan jaringan biasa. Penulisan audit sengaja
-       tidak ditunggu — respons 429 tetap harus cepat, dan kegagalan menulis log
-       tidak boleh mengubah jawaban server. */
-    void db.auditLog
-      .create({
-        data: {
-          actorId: req.user?.userId ?? null,
-          action: 'UPLOAD_RATE_LIMITED',
-          entityType: 'Upload',
-          metadata: {
-            ip: req.ip || req.socket.remoteAddress || null,
-            path: req.originalUrl,
+    const auditKey = req.user?.userId || (req.ip ? ipKeyGenerator(req.ip) : 'tanpa-identitas');
+    /* Dicatat maksimal 1x per menit per key agar flood 429 tidak membanjiri tabel audit. */
+    if (bolehCatatAuditUpload(auditKey)) {
+      void db.auditLog
+        .create({
+          data: {
+            actorId: req.user?.userId ?? null,
+            action: 'UPLOAD_RATE_LIMITED',
+            entityType: 'Upload',
+            metadata: {
+              ip: req.ip || req.socket.remoteAddress || null,
+              path: req.originalUrl,
+            },
           },
-        },
-      })
-      .catch(() => undefined);
+        })
+        .catch(() => undefined);
+    }
 
     sendError(
       res,
       'UPLOAD_RATE_LIMITED',
       'Terlalu banyak unggahan berkas dalam waktu singkat. Coba lagi beberapa menit lagi.',
+      429,
+    );
+  },
+});
+
+/**
+ * Pembatas percobaan ubah kata sandi pada `/api/v1/me/password`.
+ */
+export const passwordChangeRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 menit
+  max: process.env.NODE_ENV === 'test' ? 1000 : 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) =>
+    req.user?.userId || (req.ip ? ipKeyGenerator(req.ip) : 'tanpa-identitas'),
+  handler: (_req, res) => {
+    sendError(
+      res,
+      'PASSWORD_CHANGE_RATE_LIMITED',
+      'Terlalu banyak percobaan kata sandi yang salah. Coba lagi dalam 15 menit.',
       429,
     );
   },

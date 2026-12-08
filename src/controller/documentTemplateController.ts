@@ -91,6 +91,7 @@ export const documentTemplateController = {
       );
       res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', 'sandbox');
 
       salurkanBerkas(aliran, res, next);
     } catch (error) {

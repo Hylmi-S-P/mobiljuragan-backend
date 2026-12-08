@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import sharp from 'sharp';
 import { AppError } from './response.js';
+import { logger } from '../logger.js';
 
 /* Batasi cache & thread native libvips/sharp agar tidak memicu lonjakan RSS
    di container dengan batas memori 512 MB. */
@@ -203,7 +204,12 @@ export async function normalisasiGambar(
       );
     }
 
-    throw new AppError('FILE_UNREADABLE', `Gambar tidak dapat dibaca: ${pesan}`, 400);
+    logger.warn({ err: pesan }, '[IMAGE] Gagal memproses gambar dengan sharp.');
+    throw new AppError(
+      'FILE_UNREADABLE',
+      'Gambar tidak dapat dibaca atau formatnya rusak. Coba unggah ulang.',
+      400,
+    );
   } finally {
     lepasSlotSharp();
   }

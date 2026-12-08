@@ -5,9 +5,12 @@ import { tenggatSetelahDitolak } from '../lib/documentDeadline.js';
 import { AppError } from '../lib/response.js';
 import { documentTemplateService } from '../lib/documentTemplateService.js';
 import {
-  simpanMediaDariBase64,
+  ekstrakMediaId,
+  hapusMediaJikaYatim,
   segarkanTautanPrivat,
+  simpanMediaDariBase64,
   tautanStabil,
+  validasiKepemilikanMedia,
   type KategoriMedia,
 } from '../lib/mediaService.js';
 import {
@@ -58,25 +61,58 @@ export function toClientDocument<
  * mencapai 3 MB, dan menyimpannya sebagai teks Base64 membuat baris tabel
  * membengkak tiga kali lipat.
  */
+const POLA_DOKUMEN_FILE_INTERNAL =
+  /^\/api\/v1\/documents\/file\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.webp)$/;
+
 async function selesaikanDokumen(
   nilai: string | null | undefined,
   kategori: KategoriMedia,
   ownerUserId: string,
-): Promise<string | null> {
-  if (!nilai) return null;
+  bookingId: string,
+  actor: DocumentActor,
+): Promise<{ url: string | null; createdMediaId: string | null }> {
+  if (!nilai) return { url: null, createdMediaId: null };
 
   const bersih = nilai.trim();
-  if (!bersih) return null;
+  if (!bersih) return { url: null, createdMediaId: null };
 
-  if (bersih.startsWith('/api/v1/media/')) return bersih;
+  const isStaff = actor.role === UserRole.SUPER_ADMIN || actor.role === UserRole.ADMIN;
+
+  if (bersih.startsWith('/api/v1/media/')) {
+    const mediaId = ekstrakMediaId(bersih);
+    if (!mediaId) {
+      throw new AppError('DOCUMENT_INVALID', 'Format tautan media dokumen tidak valid.', 400);
+    }
+    const media = await validasiKepemilikanMedia({
+      mediaId,
+      kategoriDiizinkan: [kategori],
+      ownerUserId,
+      isStaff,
+    });
+    return { url: tautanStabil(media.id), createdMediaId: null };
+  }
 
   /* Berkas hasil unggahan multipart. Sudah divalidasi isinya dan dinormalkan
-     sharp oleh controller, jadi tidak perlu diproses ulang di sini. */
-  if (bersih.startsWith('/api/v1/documents/file/')) return bersih;
+     sharp oleh controller, jadi cukup pastikan path terikat ke booking ini. */
+  if (bersih.startsWith('/api/v1/documents/file/')) {
+    const cocok = POLA_DOKUMEN_FILE_INTERNAL.exec(bersih);
+    if (!cocok) {
+      throw new AppError('DOCUMENT_INVALID', 'Format jalur berkas dokumen tidak valid.', 400);
+    }
+    const [, folderId, fileName] = cocok;
+    if (folderId.toLowerCase() !== bookingId.toLowerCase()) {
+      throw new AppError(
+        'FORBIDDEN',
+        'Berkas dokumen tidak berasal dari pemesanan ini.',
+        403,
+      );
+    }
+    return { url: `/api/v1/documents/file/${folderId}/${fileName}`, createdMediaId: null };
+  }
 
   if (bersih.startsWith('data:')) {
     const media = await simpanMediaDariBase64({ base64: bersih, kategori, ownerUserId });
-    return tautanStabil(media.id);
+    return { url: tautanStabil(media.id), createdMediaId: media.id };
   }
 
   throw new AppError(
@@ -134,6 +170,23 @@ export const documentService = {
     if (!record) {
       throw new AppError('BOOKING_NOT_FOUND', 'Pemesanan tidak ditemukan.', 404);
     }
+    return { id: record.booking.id, bookingCode: record.booking.bookingCode };
+  },
+
+  /**
+   * Memastikan pemanggil berhak dan pesanan masih boleh menerima unggahan dokumen
+   * sebelum controller memproses gambar dengan sharp atau menulis ke penyimpanan.
+   */
+  async assertCanUploadDocuments(
+    bookingIdOrCode: string,
+    actor: DocumentActor,
+  ): Promise<{ id: string; bookingCode: string }> {
+    const record = await documentModel.findByBookingIdOrCode(bookingIdOrCode);
+    if (!record) {
+      throw new AppError('BOOKING_NOT_FOUND', 'Pemesanan tidak ditemukan.', 404);
+    }
+    pastikanBolehAkses(record.booking.customerId, actor);
+    assertBookingDocumentsMutable(record.booking.status);
     return { id: record.booking.id, bookingCode: record.booking.bookingCode };
   },
 
@@ -210,41 +263,70 @@ export const documentService = {
      * Ketiga berkas diselesaikan satu per satu sebelum menyentuh database,
      * agar puncak memori sharp/libvips hanya sebesar satu gambar di container 512 MB.
      */
-    const statementLetterUrl = await selesaikanDokumen(
-      data.statementLetterUrl,
-      'STATEMENT_LETTER',
-      record.booking.customerId,
-    );
-    const ktpUrl = await selesaikanDokumen(data.ktpUrl, 'KTP', record.booking.customerId);
-    const simUrl = await selesaikanDokumen(data.simUrl, 'SIM', record.booking.customerId);
+    const createdMediaIds: string[] = [];
+    try {
+      const statementRes = await selesaikanDokumen(
+        data.statementLetterUrl,
+        'STATEMENT_LETTER',
+        record.booking.customerId,
+        record.booking.id,
+        actor,
+      );
+      if (statementRes.createdMediaId) createdMediaIds.push(statementRes.createdMediaId);
 
-    const updated = await documentModel.upsertDocument(record.booking.id, {
-      statementLetterUrl,
-      ktpUrl,
-      simUrl,
-    });
+      const ktpRes = await selesaikanDokumen(
+        data.ktpUrl,
+        'KTP',
+        record.booking.customerId,
+        record.booking.id,
+        actor,
+      );
+      if (ktpRes.createdMediaId) createdMediaIds.push(ktpRes.createdMediaId);
 
-    /*
-     * Jam tenggat berhenti begitu berkas masuk. Pelanggan sudah melakukan
-     * bagiannya; yang tersisa adalah admin membuka berkas. Tanpa jeda ini,
-     * pesanan bisa dibatalkan otomatis saat berkasnya justru sedang diantre.
-     */
-    if (record.booking.documentDeadlineState === DocumentDeadlineState.RUNNING) {
-      await documentModel.updateDocumentDeadline(record.booking.id, {
-        state: DocumentDeadlineState.PAUSED,
+      const simRes = await selesaikanDokumen(
+        data.simUrl,
+        'SIM',
+        record.booking.customerId,
+        record.booking.id,
+        actor,
+      );
+      if (simRes.createdMediaId) createdMediaIds.push(simRes.createdMediaId);
+
+      const updated = await documentModel.upsertDocument(record.booking.id, {
+        statementLetterUrl: statementRes.url,
+        ktpUrl: ktpRes.url,
+        simUrl: simRes.url,
       });
-    }
 
-    return {
-      bookingId: record.booking.id,
-      bookingCode: record.booking.bookingCode,
-      document: toClientDocument({
-        ...updated,
-        statementLetterUrl: segarkanTautanPrivat(updated.statementLetterUrl, 'STATEMENT_LETTER'),
-        ktpUrl: segarkanTautanPrivat(updated.ktpUrl, 'KTP'),
-        simUrl: segarkanTautanPrivat(updated.simUrl, 'SIM'),
-      }),
-    };
+      /*
+       * Jam tenggat berhenti begitu berkas masuk. Pelanggan sudah melakukan
+       * bagiannya; yang tersisa adalah admin membuka berkas. Tanpa jeda ini,
+       * pesanan bisa dibatalkan otomatis saat berkasnya justru sedang diantre.
+       */
+      if (record.booking.documentDeadlineState === DocumentDeadlineState.RUNNING) {
+        await documentModel.updateDocumentDeadline(record.booking.id, {
+          state: DocumentDeadlineState.PAUSED,
+        });
+      }
+
+      return {
+        bookingId: record.booking.id,
+        bookingCode: record.booking.bookingCode,
+        document: toClientDocument({
+          ...updated,
+          statementLetterUrl: segarkanTautanPrivat(updated.statementLetterUrl, 'STATEMENT_LETTER'),
+          ktpUrl: segarkanTautanPrivat(updated.ktpUrl, 'KTP'),
+          simUrl: segarkanTautanPrivat(updated.simUrl, 'SIM'),
+        }),
+      };
+    } catch (error) {
+      if (createdMediaIds.length > 0) {
+        await Promise.all(
+          createdMediaIds.map((mediaId) => hapusMediaJikaYatim(mediaId).catch(() => undefined)),
+        );
+      }
+      throw error;
+    }
   },
 
   /**

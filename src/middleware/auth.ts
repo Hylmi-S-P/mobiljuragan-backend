@@ -113,7 +113,7 @@ export async function optionalAuth(req: Request, _res: Response, next: NextFunct
     const payload = verifyAuthToken(token);
     const user = await userModel.findActiveSessionUser(payload.userId);
 
-    if (user && user.isActive) {
+    if (user && user.isActive && (payload.ver ?? 0) === user.tokenVersion) {
       req.user = {
         userId: user.id,
         id: user.id,

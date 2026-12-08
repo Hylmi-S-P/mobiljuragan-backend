@@ -3,6 +3,7 @@ import { documentTemplateController } from '../../controller/documentTemplateCon
 import { requireAuth, requireRole } from '../../middleware/auth.js';
 import { UserRole } from '../../generated/prisma/client.js';
 import { unggahSatuDokumen } from '../../lib/documentTemplateBerkas.js';
+import { uploadRateLimiter } from '../../middleware/rateLimiter.js';
 
 /**
  * Template dokumen resmi.
@@ -63,6 +64,7 @@ documentTemplateRouter.post(
   '/admin/document-templates',
   requireAuth,
   requireRole(UserRole.SUPER_ADMIN),
+  uploadRateLimiter,
   unggahSatuDokumen('berkas'),
   documentTemplateController.unggah,
 );

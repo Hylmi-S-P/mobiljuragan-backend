@@ -56,6 +56,7 @@ export const documentController = {
       }
 
       res.setHeader('Content-Type', template.berkasMime);
+      res.setHeader('Content-Security-Policy', 'sandbox');
       res.setHeader('Content-Disposition',
         `inline; filename="${template.berkasNama}"; filename*=UTF-8''${encodeURIComponent(template.berkasNama)}`,
       );
@@ -113,8 +114,15 @@ export const documentController = {
    * POST /api/v1/bookings/:id/documents
    */
   async uploadBookingDocuments(req: Request, res: Response, next: NextFunction): Promise<void> {
+    const storedKeys: string[] = [];
     try {
       const { id } = req.params;
+      const actor = actorOf(req);
+
+      /* Cek otorisasi & status pesanan sebelum decode base64/sharp maupun menulis file. */
+      const bookingRef = await documentService.assertCanUploadDocuments(id, actor);
+      const prefix = bookingRef.id;
+
       const files = (req.files ?? {}) as Record<string, Express.Multer.File[] | undefined>;
       const body = (req.body ?? {}) as Record<string, string | undefined>;
 
@@ -145,39 +153,38 @@ export const documentController = {
         );
       }
 
-      /* Folder penyimpanan memakai id kanonik booking, bukan parameter mentah,
-         supaya unggahan lewat kode (mobile) dan lewat id (portal) menuju folder
-         yang sama. */
-      const bookingRef = await documentService.resolveBookingRef(id);
-      const prefix = bookingRef.id;
-
       /*
        * Diproses satu per satu, bukan Promise.all. Tiga gambar berukuran besar
        * yang di-decode bersamaan bisa memakan ratusan megabita RAM sekaligus;
        * berurutan membuat puncak memori hanya sebesar satu gambar.
        */
-      let statementLetterUrl: string | undefined;
-      let ktpUrl: string | undefined;
-      let simUrl: string | undefined;
+      const simpanBerkas = async (buffer: Buffer | null): Promise<string | undefined> => {
+        if (!buffer) return undefined;
+        const url = await processAndStoreImage(buffer, { prefix });
+        const prefixUrl = '/api/v1/documents/file/';
+        if (url.startsWith(prefixUrl)) {
+          storedKeys.push(url.slice(prefixUrl.length));
+        }
+        return url;
+      };
 
-      if (statementLetter) {
-        statementLetterUrl = await processAndStoreImage(statementLetter, { prefix });
-      }
-      if (ktp) {
-        ktpUrl = await processAndStoreImage(ktp, { prefix });
-      }
-      if (sim) {
-        simUrl = await processAndStoreImage(sim, { prefix });
-      }
+      const statementLetterUrl = await simpanBerkas(statementLetter);
+      const ktpUrl = await simpanBerkas(ktp);
+      const simUrl = await simpanBerkas(sim);
 
       const result = await documentService.uploadBookingDocuments(
-        id,
+        bookingRef.id,
         { statementLetterUrl, ktpUrl, simUrl },
-        actorOf(req),
+        actor,
       );
 
       sendSuccess(res, result, 200);
     } catch (error) {
+      if (storedKeys.length > 0) {
+        await Promise.all(
+          storedKeys.map((key) => fileStorage.delete(key).catch(() => undefined)),
+        );
+      }
       next(error);
     }
   },
@@ -192,11 +199,14 @@ export const documentController = {
     try {
       const bookingFolder = req.params.bookingId;
       const name = req.params.name;
-      const key = `${bookingFolder}/${name}`;
+      const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const WEBP_UUID_REGEX =
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.webp$/i;
 
-      if (!bookingFolder || !name || key.includes('..')) {
+      if (!bookingFolder || !name || !UUID_REGEX.test(bookingFolder) || !WEBP_UUID_REGEX.test(name)) {
         throw new AppError('INVALID_FILE_PATH', 'Nama berkas tidak valid.', 400);
       }
+      const key = `${bookingFolder}/${name}`;
 
       const user = req.user;
       if (!user) {
