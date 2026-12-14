@@ -54,6 +54,7 @@ export type AiSettingMinAggregateOutputType = {
   systemPrompt: string | null
   temperature: number | null
   maxTokens: number | null
+  reasoningEffort: string | null
   enableRag: boolean | null
   updatedAt: Date | null
 }
@@ -74,6 +75,7 @@ export type AiSettingMaxAggregateOutputType = {
   systemPrompt: string | null
   temperature: number | null
   maxTokens: number | null
+  reasoningEffort: string | null
   enableRag: boolean | null
   updatedAt: Date | null
 }
@@ -94,6 +96,7 @@ export type AiSettingCountAggregateOutputType = {
   systemPrompt: number
   temperature: number
   maxTokens: number
+  reasoningEffort: number
   enableRag: number
   updatedAt: number
   _all: number
@@ -128,6 +131,7 @@ export type AiSettingMinAggregateInputType = {
   systemPrompt?: true
   temperature?: true
   maxTokens?: true
+  reasoningEffort?: true
   enableRag?: true
   updatedAt?: true
 }
@@ -148,6 +152,7 @@ export type AiSettingMaxAggregateInputType = {
   systemPrompt?: true
   temperature?: true
   maxTokens?: true
+  reasoningEffort?: true
   enableRag?: true
   updatedAt?: true
 }
@@ -168,6 +173,7 @@ export type AiSettingCountAggregateInputType = {
   systemPrompt?: true
   temperature?: true
   maxTokens?: true
+  reasoningEffort?: true
   enableRag?: true
   updatedAt?: true
   _all?: true
@@ -275,6 +281,7 @@ export type AiSettingGroupByOutputType = {
   systemPrompt: string
   temperature: number
   maxTokens: number
+  reasoningEffort: string | null
   enableRag: boolean
   updatedAt: Date
   _count: AiSettingCountAggregateOutputType | null
@@ -318,6 +325,7 @@ export type AiSettingWhereInput = {
   systemPrompt?: Prisma.StringFilter<"AiSetting"> | string
   temperature?: Prisma.FloatFilter<"AiSetting"> | number
   maxTokens?: Prisma.IntFilter<"AiSetting"> | number
+  reasoningEffort?: Prisma.StringNullableFilter<"AiSetting"> | string | null
   enableRag?: Prisma.BoolFilter<"AiSetting"> | boolean
   updatedAt?: Prisma.DateTimeFilter<"AiSetting"> | Date | string
 }
@@ -338,6 +346,7 @@ export type AiSettingOrderByWithRelationInput = {
   systemPrompt?: Prisma.SortOrder
   temperature?: Prisma.SortOrder
   maxTokens?: Prisma.SortOrder
+  reasoningEffort?: Prisma.SortOrderInput | Prisma.SortOrder
   enableRag?: Prisma.SortOrder
   updatedAt?: Prisma.SortOrder
   _relevance?: Prisma.AiSettingOrderByRelevanceInput
@@ -362,6 +371,7 @@ export type AiSettingWhereUniqueInput = Prisma.AtLeast<{
   systemPrompt?: Prisma.StringFilter<"AiSetting"> | string
   temperature?: Prisma.FloatFilter<"AiSetting"> | number
   maxTokens?: Prisma.IntFilter<"AiSetting"> | number
+  reasoningEffort?: Prisma.StringNullableFilter<"AiSetting"> | string | null
   enableRag?: Prisma.BoolFilter<"AiSetting"> | boolean
   updatedAt?: Prisma.DateTimeFilter<"AiSetting"> | Date | string
 }, "id">
@@ -382,6 +392,7 @@ export type AiSettingOrderByWithAggregationInput = {
   systemPrompt?: Prisma.SortOrder
   temperature?: Prisma.SortOrder
   maxTokens?: Prisma.SortOrder
+  reasoningEffort?: Prisma.SortOrderInput | Prisma.SortOrder
   enableRag?: Prisma.SortOrder
   updatedAt?: Prisma.SortOrder
   _count?: Prisma.AiSettingCountOrderByAggregateInput
@@ -410,6 +421,7 @@ export type AiSettingScalarWhereWithAggregatesInput = {
   systemPrompt?: Prisma.StringWithAggregatesFilter<"AiSetting"> | string
   temperature?: Prisma.FloatWithAggregatesFilter<"AiSetting"> | number
   maxTokens?: Prisma.IntWithAggregatesFilter<"AiSetting"> | number
+  reasoningEffort?: Prisma.StringNullableWithAggregatesFilter<"AiSetting"> | string | null
   enableRag?: Prisma.BoolWithAggregatesFilter<"AiSetting"> | boolean
   updatedAt?: Prisma.DateTimeWithAggregatesFilter<"AiSetting"> | Date | string
 }
@@ -430,6 +442,7 @@ export type AiSettingCreateInput = {
   systemPrompt: string
   temperature?: number
   maxTokens?: number
+  reasoningEffort?: string | null
   enableRag?: boolean
   updatedAt?: Date | string
 }
@@ -450,6 +463,7 @@ export type AiSettingUncheckedCreateInput = {
   systemPrompt: string
   temperature?: number
   maxTokens?: number
+  reasoningEffort?: string | null
   enableRag?: boolean
   updatedAt?: Date | string
 }
@@ -470,6 +484,7 @@ export type AiSettingUpdateInput = {
   systemPrompt?: Prisma.StringFieldUpdateOperationsInput | string
   temperature?: Prisma.FloatFieldUpdateOperationsInput | number
   maxTokens?: Prisma.IntFieldUpdateOperationsInput | number
+  reasoningEffort?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   enableRag?: Prisma.BoolFieldUpdateOperationsInput | boolean
   updatedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
 }
@@ -490,6 +505,7 @@ export type AiSettingUncheckedUpdateInput = {
   systemPrompt?: Prisma.StringFieldUpdateOperationsInput | string
   temperature?: Prisma.FloatFieldUpdateOperationsInput | number
   maxTokens?: Prisma.IntFieldUpdateOperationsInput | number
+  reasoningEffort?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   enableRag?: Prisma.BoolFieldUpdateOperationsInput | boolean
   updatedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
 }
@@ -510,6 +526,7 @@ export type AiSettingCreateManyInput = {
   systemPrompt: string
   temperature?: number
   maxTokens?: number
+  reasoningEffort?: string | null
   enableRag?: boolean
   updatedAt?: Date | string
 }
@@ -530,6 +547,7 @@ export type AiSettingUpdateManyMutationInput = {
   systemPrompt?: Prisma.StringFieldUpdateOperationsInput | string
   temperature?: Prisma.FloatFieldUpdateOperationsInput | number
   maxTokens?: Prisma.IntFieldUpdateOperationsInput | number
+  reasoningEffort?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   enableRag?: Prisma.BoolFieldUpdateOperationsInput | boolean
   updatedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
 }
@@ -550,6 +568,7 @@ export type AiSettingUncheckedUpdateManyInput = {
   systemPrompt?: Prisma.StringFieldUpdateOperationsInput | string
   temperature?: Prisma.FloatFieldUpdateOperationsInput | number
   maxTokens?: Prisma.IntFieldUpdateOperationsInput | number
+  reasoningEffort?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   enableRag?: Prisma.BoolFieldUpdateOperationsInput | boolean
   updatedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
 }
@@ -576,6 +595,7 @@ export type AiSettingCountOrderByAggregateInput = {
   systemPrompt?: Prisma.SortOrder
   temperature?: Prisma.SortOrder
   maxTokens?: Prisma.SortOrder
+  reasoningEffort?: Prisma.SortOrder
   enableRag?: Prisma.SortOrder
   updatedAt?: Prisma.SortOrder
 }
@@ -602,6 +622,7 @@ export type AiSettingMaxOrderByAggregateInput = {
   systemPrompt?: Prisma.SortOrder
   temperature?: Prisma.SortOrder
   maxTokens?: Prisma.SortOrder
+  reasoningEffort?: Prisma.SortOrder
   enableRag?: Prisma.SortOrder
   updatedAt?: Prisma.SortOrder
 }
@@ -622,6 +643,7 @@ export type AiSettingMinOrderByAggregateInput = {
   systemPrompt?: Prisma.SortOrder
   temperature?: Prisma.SortOrder
   maxTokens?: Prisma.SortOrder
+  reasoningEffort?: Prisma.SortOrder
   enableRag?: Prisma.SortOrder
   updatedAt?: Prisma.SortOrder
 }
@@ -658,6 +680,7 @@ export type AiSettingSelect<ExtArgs extends runtime.Types.Extensions.InternalArg
   systemPrompt?: boolean
   temperature?: boolean
   maxTokens?: boolean
+  reasoningEffort?: boolean
   enableRag?: boolean
   updatedAt?: boolean
 }, ExtArgs["result"]["aiSetting"]>
@@ -680,11 +703,12 @@ export type AiSettingSelectScalar = {
   systemPrompt?: boolean
   temperature?: boolean
   maxTokens?: boolean
+  reasoningEffort?: boolean
   enableRag?: boolean
   updatedAt?: boolean
 }
 
-export type AiSettingOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "gatewayUrl" | "apiKey" | "activeModel" | "fallbackModel" | "fallbackGatewayUrl" | "fallbackApiKey" | "autoFallbackEnabled" | "proxyUrl" | "healthStatus" | "lastLatencyMs" | "lastHealthCheckedAt" | "systemPrompt" | "temperature" | "maxTokens" | "enableRag" | "updatedAt", ExtArgs["result"]["aiSetting"]>
+export type AiSettingOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "gatewayUrl" | "apiKey" | "activeModel" | "fallbackModel" | "fallbackGatewayUrl" | "fallbackApiKey" | "autoFallbackEnabled" | "proxyUrl" | "healthStatus" | "lastLatencyMs" | "lastHealthCheckedAt" | "systemPrompt" | "temperature" | "maxTokens" | "reasoningEffort" | "enableRag" | "updatedAt", ExtArgs["result"]["aiSetting"]>
 
 export type $AiSettingPayload<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = {
   name: "AiSetting"
@@ -705,6 +729,13 @@ export type $AiSettingPayload<ExtArgs extends runtime.Types.Extensions.InternalA
     systemPrompt: string
     temperature: number
     maxTokens: number
+    /**
+     * Tingkat penalaran (reasoning effort) yang dikirim ke gateway 9Router
+     * sebagai `reasoning_effort`: minimal | low | medium | high | xhigh | max.
+     * Kolom kosong berarti tidak ada yang dikirim, sehingga upstream memakai
+     * default dari providernya sendiri.
+     */
+    reasoningEffort: string | null
     enableRag: boolean
     updatedAt: Date
   }, ExtArgs["result"]["aiSetting"]>
@@ -1091,6 +1122,7 @@ export interface AiSettingFieldRefs {
   readonly systemPrompt: Prisma.FieldRef<"AiSetting", 'String'>
   readonly temperature: Prisma.FieldRef<"AiSetting", 'Float'>
   readonly maxTokens: Prisma.FieldRef<"AiSetting", 'Int'>
+  readonly reasoningEffort: Prisma.FieldRef<"AiSetting", 'String'>
   readonly enableRag: Prisma.FieldRef<"AiSetting", 'Boolean'>
   readonly updatedAt: Prisma.FieldRef<"AiSetting", 'DateTime'>
 }

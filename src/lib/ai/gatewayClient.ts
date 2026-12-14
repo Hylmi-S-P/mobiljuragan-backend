@@ -5,6 +5,9 @@ import {
 } from './gatewayConfig.js';
 import { pastikanUrlGatewayAman } from './gatewayUrlValidator.js';
 
+/** Tingkat penalaran yang dikenal 9Router (`reasoning_effort`). */
+export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
 export interface OpenAiToolDefinition {
   type: 'function';
   function: {
@@ -208,6 +211,11 @@ export async function callGatewayCompletion(input: {
   messages: ChatCompletionMessage[];
   temperature: number;
   maxTokens: number;
+  /**
+   * Tingkat penalaran yang dikirim sebagai `reasoning_effort`. Kosong berarti
+   * parameter tidak dikirim, sehingga upstream memakai default-nya sendiri.
+   */
+  reasoningEffort?: ReasoningEffort | string | null;
   tools?: OpenAiToolDefinition[];
   toolChoice?: 'auto' | 'none';
   timeoutMs?: number;
@@ -247,6 +255,9 @@ export async function callGatewayCompletion(input: {
       temperature: input.temperature,
       max_tokens: input.maxTokens,
     };
+    if (input.reasoningEffort && String(input.reasoningEffort).trim()) {
+      bodyPayload.reasoning_effort = String(input.reasoningEffort).trim();
+    }
     if (input.tools && input.tools.length > 0) {
       bodyPayload.tools = input.tools;
       bodyPayload.tool_choice = input.toolChoice ?? 'auto';

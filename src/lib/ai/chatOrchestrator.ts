@@ -33,6 +33,7 @@ export interface RunAssistantTurnInput {
     activeModel: string;
     temperature: number;
     maxTokens: number;
+    reasoningEffort: string | null;
     systemPrompt: string;
   }>;
 }
@@ -386,6 +387,9 @@ export async function runAssistantTurn(
   const maxTokens = Number.isFinite(rawMaxTokens)
     ? Math.min(8192, Math.max(64, Math.round(rawMaxTokens)))
     : 1200;
+  const rawReasoningEffort =
+    input.configOverride?.reasoningEffort ?? dbSetting?.reasoningEffort ?? 'medium';
+  const reasoningEffort = rawReasoningEffort?.trim() ? rawReasoningEffort.trim() : null;
   const customPrompt = input.configOverride?.systemPrompt ?? dbSetting?.systemPrompt;
   const enableRag = input.ragOverride ?? dbSetting?.enableRag ?? true;
 
@@ -454,6 +458,7 @@ export async function runAssistantTurn(
           messages,
           temperature,
           maxTokens,
+          reasoningEffort,
           tools: toolsDisabledForRun || isFinalSynthesisTurn ? undefined : AI_TOOL_DEFINITIONS,
           toolChoice: toolsDisabledForRun || isFinalSynthesisTurn ? undefined : 'auto',
           timeoutMs: Math.min(AI_TURN_TIMEOUT_MS, remainingMs),
@@ -478,6 +483,7 @@ export async function runAssistantTurn(
               messages,
               temperature,
               maxTokens,
+              reasoningEffort,
               timeoutMs: Math.min(AI_TURN_TIMEOUT_MS, retryMs),
               traceId,
               signal: input.signal,
@@ -521,6 +527,7 @@ export async function runAssistantTurn(
               messages,
               temperature,
               maxTokens,
+              reasoningEffort,
               tools: toolsDisabledForRun || isFinalSynthesisTurn ? undefined : AI_TOOL_DEFINITIONS,
               toolChoice: toolsDisabledForRun || isFinalSynthesisTurn ? undefined : 'auto',
               timeoutMs: Math.min(AI_TURN_TIMEOUT_MS, fallbackMs),

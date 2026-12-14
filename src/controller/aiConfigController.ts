@@ -5,6 +5,7 @@ import { ensureAiDefaults } from '../services/aiKnowledgeSeed.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runAssistantTurn } from '../lib/ai/chatOrchestrator.js';
+import type { ReasoningEffort } from '../lib/ai/gatewayClient.js';
 import { indexKnowledgeDocument, syncAllKnowledgeChunks } from '../lib/rag/indexer.js';
 import { invalidateRagCorpusCache } from '../lib/rag/retriever.js';
 import {
@@ -95,6 +96,7 @@ export async function getAiConfig(req: Request, res: Response): Promise<void> {
           lastLatencyMs: 0,
           temperature: 0.7,
           maxTokens: 1200,
+          reasoningEffort: 'medium',
           enableRag: true,
           systemPrompt: 'Asisten Virtual Resmi MobilJuragan Merauke.',
         },
@@ -155,6 +157,7 @@ export async function updateAiConfig(req: Request, res: Response): Promise<void>
       systemPrompt,
       temperature,
       maxTokens,
+      reasoningEffort,
       enableRag,
     } = req.body;
 
@@ -215,6 +218,33 @@ export async function updateAiConfig(req: Request, res: Response): Promise<void>
       validMaxTokens = m;
     }
 
+    const ALLOWED_REASONING_EFFORTS: ReasoningEffort[] = [
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ];
+    let validReasoningEffort: string | null | undefined;
+    if (reasoningEffort !== undefined) {
+      if (reasoningEffort === null || String(reasoningEffort).trim() === '') {
+        validReasoningEffort = null;
+      } else if (
+        ALLOWED_REASONING_EFFORTS.includes(
+          String(reasoningEffort).trim().toLowerCase() as ReasoningEffort,
+        )
+      ) {
+        validReasoningEffort = String(reasoningEffort).trim().toLowerCase();
+      } else {
+        res.status(400).json({
+          status: 'error',
+          message: 'reasoningEffort harus salah satu dari: minimal, low, medium, high, xhigh, max (atau kosong untuk default upstream).',
+        });
+        return;
+      }
+    }
+
     const updated = await db.aiSetting.upsert({
       where: { id: 'default' },
       update: {
@@ -231,6 +261,7 @@ export async function updateAiConfig(req: Request, res: Response): Promise<void>
         ...(systemPrompt !== undefined ? { systemPrompt: String(systemPrompt) } : {}),
         ...(validTemperature !== undefined ? { temperature: validTemperature } : {}),
         ...(validMaxTokens !== undefined ? { maxTokens: validMaxTokens } : {}),
+        ...(validReasoningEffort !== undefined ? { reasoningEffort: validReasoningEffort } : {}),
         ...(enableRag !== undefined ? { enableRag: Boolean(enableRag) } : {}),
       },
       create: {
@@ -252,6 +283,7 @@ export async function updateAiConfig(req: Request, res: Response): Promise<void>
         systemPrompt: systemPrompt ? String(systemPrompt) : 'Asisten MobilJuragan',
         temperature: validTemperature ?? 0.7,
         maxTokens: validMaxTokens ?? 1200,
+        reasoningEffort: validReasoningEffort ?? 'medium',
         enableRag: enableRag !== undefined ? Boolean(enableRag) : true,
       },
     });
@@ -651,6 +683,7 @@ export async function testChatSandbox(req: Request, res: Response): Promise<void
       history,
       temperature: reqTemp,
       maxTokens: reqTokens,
+      reasoningEffort: reqReasoningEffort,
       systemPrompt: reqPrompt,
     } = req.body;
 
@@ -708,6 +741,14 @@ export async function testChatSandbox(req: Request, res: Response): Promise<void
           : {}),
         ...(reqTokens !== undefined && !isNaN(Number(reqTokens))
           ? { maxTokens: Number(reqTokens) }
+          : {}),
+        ...(reqReasoningEffort !== undefined
+          ? {
+              reasoningEffort:
+                reqReasoningEffort === null || String(reqReasoningEffort).trim() === ''
+                  ? null
+                  : String(reqReasoningEffort).trim().toLowerCase(),
+            }
           : {}),
         ...(reqPrompt !== undefined && String(reqPrompt).trim()
           ? { systemPrompt: String(reqPrompt).trim() }
