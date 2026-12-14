@@ -2239,6 +2239,7 @@ export const AiSettingScalarFieldEnum = {
   systemPrompt: 'systemPrompt',
   temperature: 'temperature',
   maxTokens: 'maxTokens',
+  reasoningEffort: 'reasoningEffort',
   enableRag: 'enableRag',
   updatedAt: 'updatedAt'
 } as const
@@ -2613,7 +2614,8 @@ export const AiSettingOrderByRelevanceFieldEnum = {
   fallbackApiKey: 'fallbackApiKey',
   proxyUrl: 'proxyUrl',
   healthStatus: 'healthStatus',
-  systemPrompt: 'systemPrompt'
+  systemPrompt: 'systemPrompt',
+  reasoningEffort: 'reasoningEffort'
 } as const
 
 export type AiSettingOrderByRelevanceFieldEnum = (typeof AiSettingOrderByRelevanceFieldEnum)[keyof typeof AiSettingOrderByRelevanceFieldEnum]
