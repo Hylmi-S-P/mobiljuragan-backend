@@ -138,7 +138,7 @@ export const adminAuthController = {
           role: user.role,
           ver: user.tokenVersion ?? 0,
         },
-        rememberMe ? '7d' : '1h',
+        rememberMe ? '7d' : '24h',
       );
 
       logger.info(
